@@ -10,6 +10,7 @@ pub(super) fn upload(
     engine: &BlenderEngine,
     name: &str,
     mut mesh: DropMesh,
+    weather: bool,
 ) -> Result<(R, Vec<i32>), String> {
     let vertices = mesh.positions.len();
     if vertices > i32::MAX as usize / 3
@@ -18,6 +19,7 @@ pub(super) fn upload(
         || mesh.materials.len() != mesh.indices.len() / 3
         || mesh.normals.len() != vertices
         || mesh.clear.len() != vertices
+        || (weather && mesh.wet.len() != vertices)
         || mesh.path_m.len() != vertices
         || mesh.path_m.iter().any(|v| !v.is_finite() || *v < 0.)
         || mesh.indices.iter().any(|&i| i as usize >= vertices)
@@ -29,6 +31,7 @@ pub(super) fn upload(
             .flatten()
             .all(|v| v.is_finite())
         || !mesh.clear.iter().all(|v| (0.0..=1.0).contains(v))
+        || (weather && !mesh.wet.iter().all(|v| (0.0..=1.0).contains(v)))
     {
         return Err("invalid surface drop geometry or attribute column".into());
     }
@@ -56,6 +59,9 @@ pub(super) fn upload(
         mesh.normals.as_flattened_mut(),
     )?;
     playback::field(data, "rain_clear", "FLOAT", &mut mesh.clear)?;
+    if weather {
+        playback::field(data, "rain_wet", "FLOAT", &mut mesh.wet)?;
+    }
     playback::field(data, "rain_path_m", "FLOAT", &mut mesh.path_m)?;
     Ok((ob, mesh.materials))
 }

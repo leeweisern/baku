@@ -1,7 +1,9 @@
 //! `rain.json` seals one lossless file per exposure. RN01 is five little-endian
 //! u32s (magic, absolute frame, streak/water/film counts), followed by the
 //! corresponding little-endian f32 records. RN02 adds one final u32 bead count
-//! to the header and appends those 16-lane records after the film.
+//! to the header and appends those 16-lane records after the film. RN03 adds
+//! two more counts and appends the row-major [clear, wet] atlas followed by
+//! [u, v, volume_mm3, radius_m] for every site, including inactive ones.
 use super::{Bead, PrecipitationField, RainConfig, RainFrame, Streak, basin};
 use crate::{FluidError, FluidResult, export::all_finite, sequence::Surface};
 use bytemuck::{Zeroable, bytes_of, cast_slice, cast_slice_mut};
@@ -16,7 +18,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 pub const RAIN_MANIFEST: &str = "rain.json";
 const MANIFEST_LIMIT: u64 = 256 << 20;
-type Header = [u32; 6];
+type Header = [u32; 8];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,7 +81,12 @@ fn records([x, y]: [u32; 2]) -> u32 {
 }
 
 fn cache_version(c: &RainConfig) -> u32 {
-    if c.puddle.is_some() || c.surface_drops.is_some() || !c.show_streaks {
+    if c.surface_drops
+        .as_ref()
+        .is_some_and(|s| s.weather.is_some())
+    {
+        3
+    } else if c.puddle.is_some() || c.surface_drops.is_some() || !c.show_streaks {
         2
     } else {
         1
@@ -90,30 +97,43 @@ fn max_streaks(c: &RainConfig) -> u32 {
     if c.show_streaks { 5 * c.drops } else { 0 }
 }
 
-fn receiver_counts(c: &RainConfig) -> [u32; 3] {
+fn receiver_counts(c: &RainConfig) -> [u32; 5] {
     // The pinned grid has the same two planes. Never rebuild its bed for I/O.
     let water = c
         .puddle
         .as_ref()
         .map(|p| [p.resolution; 2])
         .or_else(|| c.shallow_water.as_ref().map(|w| w.resolution));
+    let surface = c.surface_drops.as_ref();
+    let weather = surface.and_then(|s| s.weather.as_ref());
     [
         water.map_or(0, records),
         c.thin_film.as_ref().map_or(0, |f| records(f.resolution)),
-        c.surface_drops.as_ref().map_or(0, |s| s.count),
+        surface.map_or(0, |s| s.count),
+        weather.map_or(0, |w| w.resolution[0] * w.resolution[1]),
+        weather.map_or(0, |w| w.condensation),
     ]
 }
 
 fn header_size(version: u32) -> usize {
-    if version == 1 {
-        size_of::<[u32; 5]>()
-    } else {
-        size_of::<Header>()
+    match version {
+        1 => size_of::<[u32; 5]>(),
+        2 => size_of::<[u32; 6]>(),
+        _ => size_of::<Header>(),
     }
 }
 
-fn header(version: u32, frame: u32, streaks: u32, [water, film, beads]: [u32; 3]) -> Header {
-    let magic = if version == 1 { *b"RN01" } else { *b"RN02" };
+fn header(
+    version: u32,
+    frame: u32,
+    streaks: u32,
+    [water, film, beads, traces, condensation]: [u32; 5],
+) -> Header {
+    let magic = match version {
+        1 => *b"RN01",
+        2 => *b"RN02",
+        _ => *b"RN03",
+    };
     [
         u32::from_le_bytes(magic),
         frame,
@@ -121,8 +141,33 @@ fn header(version: u32, frame: u32, streaks: u32, [water, film, beads]: [u32; 3]
         water,
         film,
         beads,
+        traces,
+        condensation,
     ]
     .map(u32::to_le)
+}
+
+fn check_traces(values: &[f32]) -> FluidResult<()> {
+    if values.iter().any(|v| !(0.0..=1.).contains(v)) {
+        return Err(invalid("invalid surface clearing or wetness"));
+    }
+    Ok(())
+}
+
+fn check_condensation(config: &RainConfig, sites: &[[f32; 4]]) -> FluidResult<()> {
+    if let Some(s) = &config.surface_drops
+        && sites.iter().any(|&[u, v, volume, radius]| {
+            // Match the mesher's 0.05–0.8 mm lenses, including SI rounding.
+            let active =
+                volume > 0. && (0.00005_f32.next_down()..=0.0008_f32.next_up()).contains(&radius);
+            !(0.0..=s.width_m).contains(&u)
+                || !(0.0..=s.height_m).contains(&v)
+                || (!active && (volume != 0. || radius != 0.))
+        })
+    {
+        return Err(invalid("invalid surface condensation site"));
+    }
+    Ok(())
 }
 
 fn swap_if_big_endian(values: &mut [f32]) {
@@ -179,12 +224,14 @@ impl RainFrame {
             .then(|| film.surface(&self.film, 1e-6, 1.))
     }
 
-    fn planes(&mut self) -> [&mut [f32]; 4] {
+    fn planes(&mut self) -> [&mut [f32]; 6] {
         [
             cast_slice_mut(&mut self.streaks),
             cast_slice_mut(&mut self.water),
             cast_slice_mut(&mut self.film),
             cast_slice_mut(&mut self.beads),
+            cast_slice_mut(&mut self.traces),
+            cast_slice_mut(&mut self.condensation),
         ]
     }
 
@@ -226,11 +273,19 @@ impl RainFrame {
     fn write(mut self, file: &mut File, config: &RainConfig) -> FluidResult<Sample> {
         let counts = receiver_counts(config);
         if self.streaks.len() > max_streaks(config) as usize
-            || [self.water.len(), self.film.len(), self.beads.len()] != counts.map(|n| n as usize)
+            || [
+                self.water.len(),
+                self.film.len(),
+                self.beads.len(),
+                self.traces.len(),
+                self.condensation.len(),
+            ] != counts.map(|n| n as usize)
         {
             return Err(invalid("wrong rain render state size"));
         }
         self.check_records()?;
+        check_traces(self.traces.as_flattened())?;
+        check_condensation(config, &self.condensation)?;
         let streaks = self.streaks.len() as u32;
         let version = cache_version(config);
         let head = header(version, self.frame, streaks, counts);
@@ -381,13 +436,14 @@ impl RainSequence {
             .get((frame - self.first) as usize)
             .filter(|s| s.streaks <= max_streaks(&self.config))
             .ok_or_else(|| invalid("missing or oversized rain sample"))?;
-        let counts @ [water, film, beads] = receiver_counts(&self.config);
+        let counts @ [water, film, beads, traces, condensation] = receiver_counts(&self.config);
         let expected = header(self.version, frame, sample.streaks, counts);
         let mut file = open_file(&dir.join(frame_file(frame)))?;
         let mut head = [0u8; size_of::<Header>()];
         let head = &mut head[..header_size(self.version)];
         file.read_exact(head)?;
-        let mut lanes = 12 * sample.streaks + 4 * (water + film) + 16 * beads;
+        let base = 12 * sample.streaks + 4 * (water + film) + 16 * beads;
+        let lanes = base + 2 * traces + 4 * condensation;
         let offset = head.len() as u64;
         if head != &bytes_of(&expected)[..head.len()]
             || file.metadata()?.len() != offset + 4 * u64::from(lanes)
@@ -399,18 +455,29 @@ impl RainSequence {
         // Recheck the digest during the direct, aligned read to catch changes.
         let mut hash = blake3::Hasher::new();
         hash.update(head);
+        // Restart at each weather plane so no site straddles two chunks.
         let mut chunk = [0f32; 16384];
-        while lanes != 0 {
-            let n = chunk.len().min(lanes as usize);
-            let values = &mut chunk[..n];
-            file.read_exact(cast_slice_mut(values))?;
-            hash.update(cast_slice(values));
-            swap_if_big_endian(values);
-            if !all_finite(values) {
-                return Err(invalid("non-finite rain cache data"));
-            }
-            lanes -= n as u32;
-        }
+        let mut scan =
+            |mut remaining: u32, check: &dyn Fn(&[f32]) -> FluidResult<()>| -> FluidResult<()> {
+                while remaining != 0 {
+                    let n = chunk.len().min(remaining as usize);
+                    let values = &mut chunk[..n];
+                    file.read_exact(cast_slice_mut(values))?;
+                    hash.update(cast_slice(values));
+                    swap_if_big_endian(values);
+                    if !all_finite(values) {
+                        return Err(invalid("non-finite rain cache data"));
+                    }
+                    check(values)?;
+                    remaining -= n as u32;
+                }
+                Ok(())
+            };
+        scan(base, &|_| Ok(()))?;
+        scan(2 * traces, &check_traces)?;
+        scan(4 * condensation, &|values| {
+            check_condensation(&self.config, cast_slice(values))
+        })?;
         let digest = hash.finalize();
         if digest.to_hex().as_str() != sample.blake3 {
             return Err(invalid("rain frame checksum mismatch"));
@@ -422,6 +489,8 @@ impl RainSequence {
             water: vec![[0.; 4]; water as usize],
             film: vec![[0.; 4]; film as usize],
             beads: vec![Bead::zeroed(); beads as usize],
+            traces: vec![[0.; 2]; traces as usize],
+            condensation: vec![[0.; 4]; condensation as usize],
         };
         let mut check = blake3::Hasher::new();
         check.update(head);
@@ -447,15 +516,19 @@ impl RainSequence {
             "nonempty": self.samples.iter().filter(|s| s.streaks != 0).count(),
             "attributes": ["rain_weight", "rain_kind"],
         }});
-        let [water, film, beads] = receiver_counts(&self.config);
-        for (name, count, stride) in [
-            ("shallow_water", water, size_of::<[f32; 4]>()),
-            ("thin_film", film, size_of::<[f32; 4]>()),
-            ("surface_drops", beads, size_of::<Bead>()),
+        let [water, film, beads, traces, condensation] =
+            receiver_counts(&self.config).map(|n| n as usize);
+        let surface = beads * size_of::<Bead>()
+            + traces * size_of::<[f32; 2]>()
+            + condensation * size_of::<[f32; 4]>();
+        for (name, bytes) in [
+            ("shallow_water", water * size_of::<[f32; 4]>()),
+            ("thin_film", film * size_of::<[f32; 4]>()),
+            ("surface_drops", surface),
         ] {
-            if count > 0 {
+            if bytes > 0 {
                 layers[name] = json!({
-                    "frames":frames, "first":first, "bytes":frames * u64::from(count) * stride as u64
+                    "frames":frames, "first":first, "bytes":frames * bytes as u64
                 });
             }
         }

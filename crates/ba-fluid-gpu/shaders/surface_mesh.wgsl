@@ -1,11 +1,19 @@
 // Indexed lenses, wet ribbons and the optional condensation layer. Appended to
-// surface_chart.wgsl. One group owns one record; only overlapping swipes need
-// arbitration, via an order-independent integer maximum.
-@group(0) @binding(2) var<uniform> mesh_info: vec4<u32>; // slots, pane offset, pane dimensions
-@group(0) @binding(3) var<storage, read> mesh_beads: array<Bead>;
-@group(0) @binding(4) var<storage, read> mesh_jobs: array<vec4<u32>>; // first, sides, spans, cols
+// surface_chart.wgsl. One group owns one regular slot or active micro-lens.
+struct MeshParams {
+    slots: u32,
+    pane_offset: u32,
+    dims: vec2<u32>,
+    regular: u32,
+    weather: u32,
+    climate: vec2<f32>, // dew point minus glass temperature, edge cooling
+}
+@group(0) @binding(2) var<uniform> mesh_info: MeshParams;
+@group(0) @binding(3) var<storage, read> mesh_records: array<vec4<f32>>; // Beads then site bodies
+@group(0) @binding(4) var<storage, read> mesh_jobs: array<vec4<u32>>; // first, sides, spans, cols/site
 @group(0) @binding(5) var<storage, read_write> mesh_positions: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> mesh_normals: array<vec4<f32>>;
+// Legacy Q16 sweep target, or the immutable interleaved clear/wet atlas.
 @group(0) @binding(7) var<storage, read_write> mesh_mask: array<atomic<u32>>;
 
 // Micron separation from the glass, and between the three optical layers.
@@ -128,6 +136,60 @@ fn track_uv(bead: Bead, bend: vec2<f32>, t: f32) -> vec2<f32> {
     return mix(mix(bead.trail.xy, bend, t), mix(bend, bead.body.xy, t), t);
 }
 
+fn wet_sample(at: vec2<i32>) -> f32 {
+    let dims = mesh_info.dims;
+    let xy = clamp(at, vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    let i = u32(xy.y) * dims.x + u32(xy.x);
+    return bitcast<f32>(atomicLoad(&mesh_mask[2u * i + 1u]));
+}
+
+// Nonnegative cubic B-spline reconstruction in atlas sample coordinates.
+// It has continuous first and second derivatives as a moving ribbon crosses
+// a texel, and never rings on the sharp boundary of a wiper stroke.
+fn trace_weights(t: f32) -> vec4<f32> {
+    let u = 1.0 - t;
+    return vec4<f32>(u*u*u, 4.0 - 6.0*t*t + 3.0*t*t*t,
+                     4.0 - 6.0*u*u + 3.0*u*u*u, t*t*t);
+}
+
+fn ribbon_wet(pixel: vec2<f32>) -> f32 {
+    let last = vec2<i32>(mesh_info.dims) - vec2<i32>(1);
+    let p = clamp(pixel, vec2<f32>(0.0), vec2<f32>(last));
+    let start = vec2<i32>(floor(p)) - vec2<i32>(1);
+    let t = fract(p);
+    let wx = trace_weights(t.x);
+    let wy = trace_weights(t.y);
+    var sum = 0.0;
+    for (var y = 0u; y < 4u; y++) {
+        for (var x = 0u; x < 4u; x++) {
+            sum += wx[x] * wy[y] * wet_sample(start + vec2<i32>(i32(x), i32(y)));
+        }
+    }
+    return clamp(sum / 36.0, 0.0, 1.0);
+}
+
+// Differentiate that same spline at a pane vertex: [-1 0 1]/2 along
+// the derivative axis, [1 4 1]/6 across it. Shade a micron of residual
+// film without blurring the actual clear/wet point attributes. Convert
+// sample slopes to the orthonormal frame, including sampled-chart shear.
+fn film_normal(b: Basis, xy: vec2<i32>) -> vec3<f32> {
+    let dx = vec2<i32>(1, 0);
+    let dy = vec2<i32>(0, 1);
+    let a = wet_sample(xy - dx - dy);
+    let c = wet_sample(xy + dx - dy);
+    let d = wet_sample(xy - dx + dy);
+    let e = wet_sample(xy + dx + dy);
+    let du = (c - a) + 4.0 * (wet_sample(xy + dx) - wet_sample(xy - dx)) + (e - d);
+    let dv = (d - a) + 4.0 * (wet_sample(xy + dy) - wet_sample(xy - dy)) + (e - c);
+    let density = vec2<f32>(mesh_info.dims - vec2<u32>(1u)) / vec2<f32>(chart_params.u.w, chart_params.v.w);
+    let slope = (1e-6 / 12.0) * vec2<f32>(du, dv) * density;
+    let x = slope.x / b.uv_scale.x;
+    let y = (slope.y - b.skew * x) / b.uv_scale.y;
+    // Limit relief on highly compressed UV triangles.
+    let scale = min(1.0, 0.1 / max(1e-8, length(vec2<f32>(x, y))));
+    return b.normal - (b.u * x + b.v * y) * scale;
+}
+
 fn mesh_track(bead: Bead, bend: vec2<f32>, first: u32, spans: u32, cols: u32, lane: u32) {
     let last = (spans - 1u) * cols + 1u;
     if (lane > last) { return; }
@@ -146,7 +208,8 @@ fn mesh_track(bead: Bead, bend: vec2<f32>, first: u32, spans: u32, cols: u32, la
     let grain = 0.78+0.16*sin(947.0*uv.y+57.0*uv.x)+0.06*sin(1183.0*uv.x);
     let width = grain*min(bead.trail.w * 0.38, 0.15 * span_m);
     let taper = sqrt(smoothstep(0.0, 0.25, t) * smoothstep(0.0, 0.18, 1.0 - t));
-    let b = chart(uv + mesh_uv(base, side * (x * width * taper)));
+    let point = uv + mesh_uv(base, side * (x * width * taper));
+    let b = chart(point);
     // Parabolic wet cross section: area = 4/3 * half_width * peak.
     // Settle its crown under the head before entering the contact disk.
     let peak = min(0.09 * width, 0.75e-9 * bead.trail.z / max(1e-16, width * span_m));
@@ -157,14 +220,22 @@ fn mesh_track(bead: Bead, bend: vec2<f32>, first: u32, spans: u32, cols: u32, la
     let slope = 2.0 * x * relief / max(1e-12, width);
     let n = b.normal + (b.u * side.x + b.v * side.y) * slope;
     let optical_depth = min(0.13,0.018+0.12*(relief/(relief+0.000025)));
-    mesh_vertex(first + lane, b.origin + b.normal * height, n, optical_depth * taper * (1.0-x*x));
+    var coverage = optical_depth * taper * (1.0-x*x);
+    if (mesh_info.weather != 0u && coverage > 0.0) {
+        // The tail predates the head. Even a still-massive detached strip
+        // becomes transparent as its local residual film evaporates.
+        let st = point / vec2<f32>(chart_params.u.w, chart_params.v.w);
+        let wet = ribbon_wet(st * vec2<f32>(mesh_info.dims - vec2<u32>(1u)));
+        coverage *= wet * smoothstep(0.0, 0.75, t);
+    }
+    mesh_vertex(first + lane, b.origin + b.normal * height, n, coverage);
 }
 
 // Sample the same quadratic as the wet strip. Feather sub-texel sweeps, and
 // combine coverage by max rather than accumulating haze removal at crossings.
 // The bounded footprint keeps work local even on very small macro charts.
 fn mesh_sweep(bead: Bead, bend: vec2<f32>, lane: u32) {
-    let dims = mesh_info.zw;
+    let dims = mesh_info.dims;
     let density = vec2<f32>(dims - vec2<u32>(1u)) / vec2<f32>(chart_params.u.w, chart_params.v.w);
     let path = length((bend - bead.trail.xy) * density) + length((bead.body.xy - bend) * density);
     let steps = u32(clamp(ceil(1.6 * path), 1.0, 1536.0));
@@ -198,16 +269,24 @@ fn mesh_drops(@builtin(workgroup_id) group_id: vec3<u32>,
               @builtin(num_workgroups) groups: vec3<u32>,
               @builtin(local_invocation_index) lane: u32) {
     let slot = group_id.y * groups.x + group_id.x;
-    if (slot >= mesh_info.x) { return; }
+    if (slot >= mesh_info.slots) { return; }
     let job = mesh_jobs[slot];
-    let bead = mesh_beads[slot];
+    let rings = (job.y + 3u) / 4u;
+    if (slot >= mesh_info.regular) {
+        if (lane < rings * job.y) {
+            let body = mesh_records[4u * mesh_info.regular + job.w];
+            mesh_cap(body, vec2<f32>(0.0), job.x, job.y, rings, lane);
+        }
+        return;
+    }
+    let i = 4u * slot;
+    let bead = Bead(mesh_records[i], mesh_records[i + 1u], mesh_records[i + 2u], mesh_records[i + 3u]);
     var first = job.x;
     if (job.y > 0u) {
-        let rings = (job.y + 3u) / 4u;
         mesh_cap(bead.body, bead.motion.xy, first, job.y, rings, lane);
         first += 2u + (rings + 1u) * job.y;
     }
-    let wipe = mesh_info.z > 0u && (job.z > 0u || bead.history.z > 0.0)
+    let wipe = mesh_info.weather == 0u && mesh_info.dims.x > 0u && (job.z > 0u || bead.history.z > 0.0)
         && any(bead.trail.xy != bead.body.xy);
     if (job.z > 0u || wipe) {
         let bend = track_bend(bead);
@@ -218,11 +297,22 @@ fn mesh_drops(@builtin(workgroup_id) group_id: vec3<u32>,
 
 @compute @workgroup_size(64)
 fn mesh_mist(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = mesh_info.zw;
+    let dims = mesh_info.dims;
     if (id.x >= dims.x * dims.y) { return; }
     let xy = vec2<u32>(id.x % dims.x, id.x / dims.x);
     let st = vec2<f32>(xy) / vec2<f32>(dims - vec2<u32>(1u));
     let b = chart(st * vec2<f32>(chart_params.u.w, chart_params.v.w));
+    let i = mesh_info.pane_offset + id.x;
+    if (mesh_info.weather != 0u) {
+        let swept = bitcast<f32>(atomicLoad(&mesh_mask[2u * id.x]));
+        let edge = min(st, vec2<f32>(1.0) - st);
+        let cooling = mesh_info.climate.y * exp(-8.0 * min(edge.x, edge.y));
+        let fog = clamp((mesh_info.climate.x + cooling) / 4.0, 0.0, 1.0);
+        let clear = 1.0 - fog * (1.0 - swept);
+        mesh_vertex(i, b.origin + b.normal * MIST_BASE, film_normal(b, vec2<i32>(xy)), clear);
+        mesh_normals[i].w = wet_sample(vec2<i32>(xy));
+        return;
+    }
     let coverage = f32(atomicLoad(&mesh_mask[id.x])) / 65535.0;
-    mesh_vertex(mesh_info.y + id.x, b.origin + b.normal * MIST_BASE, b.normal, coverage);
+    mesh_vertex(i, b.origin + b.normal * MIST_BASE, b.normal, coverage);
 }

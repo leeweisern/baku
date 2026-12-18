@@ -346,6 +346,16 @@ fn receiver_preset<'de, P: Deserialize<'de> + Default>(
 }
 
 impl RainConfig {
+    /// Mean wind in the horizontal frame of the periodic flight tile.
+    /// Both launch and its traversal bound apply shear to this same mean.
+    pub(super) fn flight_wind(&self) -> Vec2 {
+        let wind = Vec2::from(self.wind);
+        match self.surface_drops.as_ref().and_then(|d| d.weather.as_ref()) {
+            Some(w) => wind - Vec3::from(w.surface_velocity).truncate(),
+            None => wind,
+        }
+    }
+
     /// Materialize the solver input only at setup. The cache stores the
     /// authored puddle, never a second copy of its sampled bed.
     pub fn water(&self) -> Option<ShallowWaterConfig> {
@@ -565,7 +575,7 @@ impl RainConfig {
             let span = hi - lo;
             let slow = (9.65 - 10.3 * (-0.6 * self.min_mm).exp())
                 * if self.sleet > 0. { 0.83 } else { 1. };
-            let drift = (Vec2::from(self.wind).abs() * (1. + 0.5 * self.shear.abs())
+            let drift = (self.flight_wind().abs() * (1. + 0.5 * self.shear.abs())
                 + Vec2::splat(self.gust))
                 * (span.z / slow);
             require(

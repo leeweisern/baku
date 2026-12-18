@@ -17,7 +17,7 @@ struct Params {
     u: vec4<f32>, // unit tangent + film width
     v: vec4<f32>, // unit tangent + film height
     normal: vec4<f32>, // film normal, near fade
-    modes: vec4<u32>, // stable basin, individual beads, expose, reserved
+    modes: vec4<u32>, // stable basin, beads (2 = weather), expose, surface vz bits
 }
 struct Roof { rect: vec4<f32>, z: vec4<f32> }
 struct Streak { head: vec4<f32>, tail: vec4<f32>, motion: vec4<f32> }
@@ -83,6 +83,12 @@ fn flat(t:f32,layer:u32,pos:vec3<f32>) -> Contact {
     return Contact(t,layer,pos,vec2<f32>(0.0),vec3<f32>(0.0,0.0,1.0));
 }
 
+// Flight XY already follows the vehicle-relative tile. Only the vertical
+// terminal speed still needs to be expressed in the frame of the glass.
+fn incident(vel:vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(vel.xy,vel.z-bitcast<f32>(p.modes.w));
+}
+
 // Walk the periodic images crossed by this flight, not just the image
 // containing its launch point. Host validation bounds the traversal.
 fn intercept_wall(origin:vec3<f32>, vel:vec3<f32>, vn:f32, hit:Contact) -> Contact {
@@ -100,7 +106,8 @@ fn intercept_wall(origin:vec3<f32>, vel:vec3<f32>, vn:f32, hit:Contact) -> Conta
         if(p.modes.y!=0u){
             let part = surface_hit(start+t0*vel,vel,min(t1,hit.time)-t0);
             let t = t0+part.time;
-            if(part.time>=0.0 && t<=hit.time){
+            if(part.time>=0.0 && t<=hit.time &&
+               (p.modes.y!=2u || dot(incident(vel),part.normal)<0.0)){
                 return Contact(t,4u,start+t*vel,part.uv,part.normal);
             }
         } else {
@@ -245,6 +252,7 @@ fn expose(base:u32, f:Flight, life:f32, age:f32, close:f32, remaining:f32, newbo
     if (shaded(pos)) {return mask;}
     atomicAdd(&totals[0],1u);
     let n = hit.n;
+    var incoming = vel;
     if(hit.layer==1u) {
         deposit((pos.xy-p.water.xy)/p.water.zw,p.dims.xy,0u,d,-vel.z);
     } else if(hit.layer==2u) {
@@ -254,10 +262,17 @@ fn expose(base:u32, f:Flight, life:f32, age:f32, close:f32, remaining:f32, newbo
         // Thin-film and droplet receivers are exclusive, so use binding 6
         // as a fixed-address stream, with no append order or CPU count.
         let volume = round(d*d*d*64.0)*p.look.w*1e9;
-        wall[2u*(base/5u)+u32(newborn)] = vec4<f32>(hit.uv,volume,-dot(vel,n));
+        let slot = 2u*(base/5u)+u32(newborn);
+        if(p.modes.y==2u){
+            incoming = incident(vel);
+            wall[2u*p.counts.x+slot] = vec4<f32>(incoming,d);
+        }
+        // Front faces use cross(U,V): -X and an uphill -Y,+Z tangent
+        // face +Y,+Z, so a +Y vehicle meets the rain from the front.
+        wall[slot] = vec4<f32>(hit.uv,volume,-dot(incoming,n));
     }
     if(p.modes.z==0u){return mask;}
-    let speed = max(-dot(n,vel),0.0);
+    let speed = max(-dot(n,incoming),0.0);
     let weber = d*speed*speed/0.072;
     if (weber<=40.0 || f.params.y>=p.look.z){return mask;}
     let axis = select(vec3<f32>(0.0,1.0,0.0),vec3<f32>(1.0,0.0,0.0),abs(n.y)>0.95);

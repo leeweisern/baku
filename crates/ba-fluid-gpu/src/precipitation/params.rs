@@ -28,6 +28,7 @@ impl Params {
     pub fn new(c: &RainConfig, water: Option<&crate::shallow_water::ShallowWaterConfig>) -> Self {
         let (lo, hi) = (Vec3::from(c.domain_min), Vec3::from(c.domain_max));
         let span = hi - lo;
+        let wind = c.flight_wind();
         let dt = c.fps.recip();
         let lambda = 4.1 * c.rate_mm_hr.powf(-0.21);
         let tail = 1. - (-lambda * (c.max_mm - c.min_mm)).exp();
@@ -56,7 +57,7 @@ impl Params {
             low: lo.extend(dt).to_array(),
             span: span.extend(dt * c.shutter_angle / 360.).to_array(),
             spectrum: [c.min_mm, tail, lambda.recip(), scale],
-            wind: [c.wind[0], c.wind[1], c.gust, c.shear],
+            wind: [wind.x, wind.y, c.gust, c.shear],
             look: [c.optics.width, c.sleet, c.splash, volume as f32],
             eye: [0.; 4],
             front: [0.; 4],
@@ -103,6 +104,12 @@ impl Params {
             p.normal[..3].copy_from_slice(&f.normal());
         }
         if let Some(d) = &c.surface_drops {
+            if let Some(w) = &d.weather {
+                // Keep vertical flight lifetimes (and calibrated flux) in the
+                // world frame. Subtract vertical receiver motion at contact.
+                p.modes[1] = 2;
+                p.modes[3] = w.surface_velocity[2].to_bits();
+            }
             p.plane[..3].copy_from_slice(&d.origin);
             p.u = Vec3::from(d.tangent_u)
                 .normalize()

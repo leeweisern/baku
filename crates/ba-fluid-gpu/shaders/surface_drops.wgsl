@@ -7,6 +7,12 @@ struct DropParams {
     fluid: vec4<f32>,    // density, surface tension, viscosity, wind gain
     cap: vec4<f32>,      // V/a^3 at rest, receding, advancing; delta cos
     forcing: vec4<f32>,  // dt, world wind xy, inverse bin pitch
+    air: vec4<f32>,      // relative air xyz, retained tangential impulse fraction
+    accel: vec4<f32>,    // surface acceleration xyz, step end time
+    climate: vec4<f32>,  // dew minus glass, edge cooling, refog and dry factors
+    atlas: vec4<u32>,    // resolution xy (zero disables weather), site count, unused
+    blade: vec4<f32>,    // pivot xy, inner and outer radii
+    arc: vec4<f32>,      // previous/current angles, stroke active, unused
 }
 
 // 64-byte stride. All decisions derived from unordered lists are integer
@@ -16,10 +22,12 @@ struct Contact {
     path: vec4<f32>,     // displacement, footprint radius
     link: u32,           // bin links and rain links are 1-based
     partner: atomic<u32>,
-    offer: atomic<u32>,  // rain id, then capillary donor id
+    offer: atomic<u32>,  // rain birth, then splash, then capillary donor
     request: u32,        // vacancy requested by this trail
     first_hit: atomic<u32>,
     max_volume: atomic<u32>,
+    max_speed: atomic<u32>, // moment scale and strongest local pulse use tail padding
+    wake: atomic<u32>,
 }
 @group(0) @binding(2) var<uniform> p: DropParams;
 @group(0) @binding(3) var<storage, read_write> beads: array<Bead>;
@@ -30,6 +38,7 @@ struct Contact {
 @group(1) @binding(1) var<storage, read_write> routes: array<vec2<u32>>;
 
 const NONE = 0xffffffffu;
+const SPLASH = 0x40000000u;
 const SHED = 0x80000000u;
 const PI = 3.14159265;
 
@@ -56,6 +65,10 @@ fn gravity(b: Basis) -> vec2<f32> {
     return -9.81 * vec2<f32>(b.u.z, b.v.z);
 }
 
+fn tangent(b: Basis, v: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(dot(v, b.u), dot(v, b.v));
+}
+
 fn radius(volume: f32, coefficient: f32) -> f32 {
     return 0.001 * pow(volume / coefficient, 1.0 / 3.0);
 }
@@ -77,6 +90,12 @@ fn seed_beads(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p.counts.x) { return; }
     let key = scramble(i ^ p.counts.z);
     let mobile = i < p.counts.y;
+    // A condensate-covered pane can keep a quarter of the static cohort
+    // free for live rainfall without spending any moving or micro slots.
+    if (p.atlas.z > 0u && p.counts.x > 16u && i >= p.counts.x - (p.counts.x - p.counts.y)/4u) {
+        beads[i] = Bead();
+        return;
+    }
     let q = unit(key + 2u);
     let mm = mix(p.extent.z, p.extent.w, select(0.78 * q*q*q, 0.8 + 0.2*q, mobile));
     let uv = vec2<f32>(unit(key), unit(key + 1u)) * p.extent.xy;
@@ -84,10 +103,71 @@ fn seed_beads(@builtin(global_invocation_id) gid: vec3<u32>) {
     b.body = vec4<f32>(uv, p.cap.x * mm*mm*mm, 0.001 * mm);
     if (mobile) {
         let basis = chart(uv);
-        let v = gravity(basis) * (0.006 + 0.006 * unit(key + 3u));
+        var g = gravity(basis);
+        if (p.atlas.x > 0u) { g -= tangent(basis, p.accel.xyz); }
+        let v = g * (0.006 + 0.006 * unit(key + 3u));
         b.motion = vec4<f32>(to_uv(basis, v), 1.0, 0.0);
     }
     beads[i] = b;
+}
+
+// Circular segment seen edge-on by the air. Solve t^3 + 3t = 6V/(pi a^3)
+// for t=h/a; the contact-angle limits bound t below one.
+fn lateral_area(volume: f32, a: f32) -> f32 {
+    let rhs = 6e-9 * volume / (PI * a*a*a);
+    var t = rhs / 3.0;
+    for (var i = 0u; i < 3u; i++) {
+        t = (2.0*t*t*t + rhs) / (3.0*t*t + 3.0);
+    }
+    let sphere = a * (1.0 + t*t) / (2.0*t);
+    return sphere*sphere * (2.0*atan(t)) - a * (sphere - a*t);
+}
+
+// A fixed field on the pane, independent of which slot occupies a site.
+// The pinning wavelength scales with the capillary length.
+fn grain_phase(basis: Basis, uv: vec2<f32>) -> f32 {
+    let scale = sqrt(9.81 * p.fluid.x / p.fluid.y);
+    return dot(metric(basis, uv), vec2<f32>(0.6, 0.8)) * scale + 2.0*PI*unit(p.counts.z);
+}
+
+fn pin_force(a: f32, phase: f32) -> f32 {
+    return PI * a * p.fluid.y * p.cap.w * (1.0 + 0.18*sin(phase));
+}
+
+fn weather_velocity(b: Bead, basis: Basis, mass: f32) -> vec2<f32> {
+    let dt = p.forcing.x;
+    let r = b.body.w;
+    let v = metric(basis, b.motion.xy);
+    let air = tangent(basis, p.air.xyz);
+    let slip = air - v;
+    // SI Schiller-Naumann drag, rho_air=1.2 kg/m^3, mu_air=18.1 uPa s.
+    // Freeze C_D |slip| but solve (air - v_new) implicitly with wall drag.
+    let normal = dot(basis.normal, p.air.xyz);
+    let speed = length(vec3<f32>(slip, normal));
+    let re = max(1e-6, 2.0 * 1.2 * r * speed / 1.81e-5);
+    let cd = max(0.44, 24.0/re * (1.0 + 0.15*pow(re, 0.687)));
+    // Bound the oblique silhouette below by the projected footprint.
+    // Use full airspeed for dynamic pressure, but transmit only tangent force.
+    let area_speed = max(lateral_area(b.body.z, r) * speed, PI*r*r * abs(normal));
+    let k = 0.6 * cd * area_speed * p.fluid.w / mass;
+    let g = gravity(basis) - tangent(basis, p.accel.xyz);
+    let phase = grain_phase(basis, b.body.xy);
+    let pin = pin_force(r, phase) / mass;
+    let drive = g + k*slip;
+    if (b.motion.z < 0.5 && length(v + dt*drive) <= dt*pin) {
+        return vec2<f32>(0.0);
+    }
+    // Follow the transverse component of the defect gradient downhill.
+    // A stationary cap cannot acquire a direction from normal wind alone.
+    let side = vec2<f32>(-drive.y, drive.x) / max(1e-12, length(drive));
+    let slope = 0.18*cos(phase)*dot(side, vec2<f32>(0.6, 0.8));
+    let bend = -side * slope * min(pin, length(drive));
+    // Kinetic retention is lower than static retention. Shrinking the
+    // trial momentum toward zero arrests the line without reversing it.
+    let trial = v + dt * (g + k*air + bend);
+    let wall = 16.0 + 85.0 * p.fluid.z * r / mass;
+    let rate = min(0.55, max(0.0, length(trial) - dt*0.24*pin) / (1.0 + dt*(wall + k)));
+    return trial * (rate / max(1e-12, length(trial)));
 }
 
 // Semicircular pinned contact line: pi a gamma (cos(theta_r)-cos(theta_a)).
@@ -110,33 +190,41 @@ fn drift(i: u32, src: Bead, basis: Basis) -> Bead {
     b.body.w = r;
     b.motion.w += dt;
     let mass = 1e-9 * p.fluid.x * b.body.z;
-    let wind = vec2<f32>(dot(p.forcing.yz, basis.u.xy), dot(p.forcing.yz, basis.v.xy));
-    let drive = gravity(basis) + (1.9 * p.fluid.w * r*r / mass) * length(wind) * wind;
-    let force = length(drive);
-    let vel = metric(basis, src.motion.xy);
-    let sliding = src.motion.z > 0.5 || dot(vel, vel) > 1e-10;
-    let key = scramble(i ^ p.counts.z);
-    let retention = PI * r * p.fluid.y * p.cap.w / mass;
-    let pin = retention * (0.68 + 0.45 * unit(key));
-    if (!sliding && force <= pin) { return b; }
+    var duv: vec2<f32>;
+    var rate: f32;
+    if (p.atlas.x > 0u) {
+        let velocity = weather_velocity(b, basis, mass);
+        rate = length(velocity);
+        duv = to_uv(basis, velocity);
+    } else {
+        let wind = vec2<f32>(dot(p.forcing.yz, basis.u.xy), dot(p.forcing.yz, basis.v.xy));
+        let drive = gravity(basis) + (1.9 * p.fluid.w * r*r / mass) * length(wind) * wind;
+        let force = length(drive);
+        let vel = metric(basis, src.motion.xy);
+        let sliding = src.motion.z > 0.5 || dot(vel, vel) > 1e-10;
+        let key = scramble(i ^ p.counts.z);
+        let retention = PI * r * p.fluid.y * p.cap.w / mass;
+        let pin = retention * (0.68 + 0.45 * unit(key));
+        if (!sliding && force <= pin) { return b; }
 
-    // Spatially correlated defects modulate both release and lateral creep.
-    let grain = dot(uv, vec2<f32>(152.0, 217.0)) + 6.2831853 * unit(key + 8u);
-    let bend = sin(grain) + 0.45 * sin(0.37 * grain + 2.1);
-    let accel = drive + 0.21 * bend * vec2<f32>(drive.y, -drive.x);
-    let free = vel + dt * accel;
-    let speed = length(free);
-    // Local pin sites arrest a receding line until another hit frees it.
-    let defect = smoothstep(0.78, 1.0, sin(0.71*grain + 1.1));
-    let slip = pin * (0.14 + 0.057 * sin(1.73 * grain) + 0.27*defect);
-    let drag = 16.0 + 85.0 * p.fluid.z * r / mass;
-    let rate = min(0.55, max(0.0, speed - dt * slip) / (1.0 + dt * drag));
+        // Spatially correlated defects modulate both release and lateral creep.
+        let grain = dot(uv, vec2<f32>(152.0, 217.0)) + 6.2831853 * unit(key + 8u);
+        let bend = sin(grain) + 0.45 * sin(0.37 * grain + 2.1);
+        let accel = drive + 0.21 * bend * vec2<f32>(drive.y, -drive.x);
+        let free = vel + dt * accel;
+        let speed = length(free);
+        // Local pin sites arrest a receding line until another hit frees it.
+        let defect = smoothstep(0.78, 1.0, sin(0.71*grain + 1.1));
+        let slip = pin * (0.14 + 0.057 * sin(1.73 * grain) + 0.27*defect);
+        let drag = 16.0 + 85.0 * p.fluid.z * r / mass;
+        rate = min(0.55, max(0.0, speed - dt * slip) / (1.0 + dt * drag));
+        duv = to_uv(basis, free * (rate / max(speed, 1e-12)));
+    }
     if (rate < 1e-6) {
         b.motion = vec4<f32>(0.0, 0.0, 0.0, b.motion.w);
         return b;
     }
 
-    let duv = to_uv(basis, free * (rate / max(speed, 1e-12)));
     let end = uv + dt * duv;
     b.motion = vec4<f32>(duv, 1.0, b.motion.w);
     // Entrained film occupies the swept width times its capillary-number
@@ -194,21 +282,30 @@ fn cell_of(pos: vec3<f32>) -> vec3<i32> {
 
 // A two-level vacancy bitmap is deterministic even when many slots empty
 // together. A residual trail always retains exclusive ownership of its slot.
-fn vacancy(key: u32) -> u32 {
+fn vacancy_except(key: u32, skip: vec2<u32>) -> u32 {
     let ticket = key % p.counts.x;
     let base = p.bins.y - p.bins.w;
     for (var k = 0u; k < p.bins.w; k++) {
         let block = (ticket / 1024u + k) % p.bins.w;
-        let words = atomicLoad(&heads[base + block]);
-        if (words != 0u) {
+        var words = atomicLoad(&heads[base + block]);
+        while (words != 0u) {
             let after = words & (NONE << ((ticket / 32u) & 31u));
             let word = 32u * block + firstTrailingBit(select(words, after, after != 0u));
-            let bits = atomicLoad(&heads[p.bins.x + word]);
-            let tail = bits & (NONE << (ticket & 31u));
-            return 32u * word + firstTrailingBit(select(bits, tail, tail != 0u));
+            var bits = atomicLoad(&heads[p.bins.x + word]);
+            if (skip.x / 32u == word) { bits &= ~(1u << (skip.x & 31u)); }
+            if (skip.y / 32u == word) { bits &= ~(1u << (skip.y & 31u)); }
+            if (bits != 0u) {
+                let tail = bits & (NONE << (ticket & 31u));
+                return 32u * word + firstTrailingBit(select(bits, tail, tail != 0u));
+            }
+            words &= ~(1u << (word & 31u));
         }
     }
     return NONE;
+}
+
+fn vacancy(key: u32) -> u32 {
+    return vacancy_except(key, vec2<u32>(NONE));
 }
 
 @compute @workgroup_size(128)
@@ -220,6 +317,10 @@ fn advance(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&nodes[i].offer, NONE);
     atomicStore(&nodes[i].first_hit, 0u);
     atomicStore(&nodes[i].max_volume, 0u);
+    if (p.atlas.x > 0u) {
+        atomicStore(&nodes[i].max_speed, 0u);
+        atomicStore(&nodes[i].wake, 0u);
+    }
     nodes[i].request = NONE;
     if (src.body.z <= 0.0) {
         if (src.trail.z <= 0.0) {
@@ -230,7 +331,8 @@ fn advance(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let basis = chart(src.body.xy);
-    let b = drift(i, src, basis);
+    var b = drift(i, src, basis);
+    if (p.atlas.x > 0u) { b = weather_step(src, b, basis); }
     predicted[i] = b;
     let start = select(vec3<f32>(src.body.xy, 0.0), basis.origin, chart_params.grid.x > 0.0);
     var delta = vec3<f32>(0.0);
@@ -259,6 +361,10 @@ fn compare_pair(i: u32, j: u32, centre: vec4<f32>, path: vec4<f32>) {
     let r = path.w + nodes[j].path.w;
     let d2 = dot(gap, gap);
     if (d2 <= r*r) {
+        if (p.atlas.x > 0u && chart_params.grid.x > 0.0 &&
+            dot(chart(predicted[i].body.xy).normal, chart(predicted[j].body.xy).normal) < 0.85) {
+            return;
+        }
         let key = u32(min(65534.0, 65534.0 * d2 / (r*r))) << 16u;
         atomicMin(&nodes[i].partner, key | j);
         atomicMin(&nodes[j].partner, key | i);
@@ -304,6 +410,24 @@ fn find_contacts(i: u32) {
     }
 }
 
+// Return (length, fastest-growing wavelength). The ribbon's painted
+// width is not its hydraulic diameter. Match the cylinder to the actual
+// retained water per metre of quadratic track (five-point Gauss-Legendre).
+fn filament(b: Bead) -> vec2<f32> {
+    let start = bin_position(b.trail.xy);
+    let end = bin_position(b.body.xy);
+    if (p.atlas.x == 0u) { return vec2<f32>(distance(start, end), 4.5*b.trail.w); }
+    let mid = 0.5 * (end - start);
+    let turn = start + mid - bin_position(b.history.xy);
+    let a = 0.53846931 * turn;
+    let c = 0.90617985 * turn;
+    let len = 0.56888889 * length(mid)
+            + 0.47862867 * (length(mid + a) + length(mid - a))
+            + 0.23692689 * (length(mid + c) + length(mid - c));
+    let r = sqrt(1e-9 * b.trail.z / (PI * max(len, 1e-8)));
+    return vec2<f32>(len, 9.02*r);
+}
+
 @compute @workgroup_size(128)
 fn contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -315,11 +439,13 @@ fn contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A long wet filament pinches off from the tail. A detached track
     // eventually beads up completely. Water stays put if no slot is free.
     let orphan = b.body.z <= 0.0;
-    let len = distance(bin_position(b.trail.xy), bin_position(b.body.xy));
+    let track = filament(b);
+    let len = track.x;
     let key = scramble(i ^ p.counts.z ^ (p.counts.w * 7919u));
     let ratio = len/max(1e-7,b.trail.w);
     let rate = min(48.0,select(2.8,12.0,orphan)+0.34*ratio) / (1.0+8.0*p.fluid.z);
-    if ((!orphan && len < 6.0 * b.trail.w) || unit(key) >= p.forcing.x * rate) { return; }
+    let minimum = select(6.0 * b.trail.w, 2.0 * track.y, p.atlas.x > 0u);
+    if ((!orphan && len < minimum) || unit(key) >= p.forcing.x * rate) { return; }
     let dst = vacancy(scramble(key + 1u));
     if (dst != NONE) {
         nodes[i].request = dst;
@@ -336,10 +462,22 @@ fn capture(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (id >= p.bins.z) { return; }
     let hit = rain[id];
     if (hit.z <= 0.0) { return; }
+    if (p.atlas.x > 0u) { weather_impact(hit.xy, hit.z); }
     let pos = bin_position(hit.xy);
     let home = cell_of(pos);
     let depth = select(0, 1, chart_params.grid.x > 0.0);
     let ring = select(2, 1, depth != 0);
+    // Nearby pinned caps feel the strongest normal pulse in the local
+    // stencil. Use D/u as contact time and screen over a capillary length.
+    // Max is insensitive to both insertion order and repeated hash buckets.
+    var pulse = 0.0;
+    var lc = 0.0;
+    if (p.atlas.x > 0u && hit.w > 0.0) {
+        let diameter = 0.001 * rain[p.bins.z + id].w;
+        let duration = min(p.forcing.x, max(1e-6, diameter / hit.w));
+        pulse = 0.08e-9 * p.fluid.x * hit.z * hit.w / duration;
+        lc = sqrt(p.fluid.y / (9.81 * p.fluid.x));
+    }
     var best = NONE;
     // Exclude distant hash aliases from saturated catchments.
     var dist = 6.25 / (p.forcing.w * p.forcing.w);
@@ -354,6 +492,10 @@ fn capture(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let t = clamp(dot(offset, path.xyz) / max(dot(path.xyz, path.xyz), 1e-18), -0.5, 0.5);
                     let gap = offset - path.xyz * t;
                     let d2 = dot(gap, gap) - path.w * path.w;
+                    if (pulse > 0.0 && d2 > 0.0 && dot(gap,gap) < 36.0*lc*lc) {
+                        let wake = pulse * exp(-length(gap) / lc);
+                        atomicMax(&nodes[j].wake, bitcast<u32>(wake));
+                    }
                     if (d2 < dist || (d2 == dist && j < best)) {
                         best = j;
                         dist = d2;
@@ -394,6 +536,49 @@ fn overflow(uv: vec2<f32>, available: u32) -> u32 {
     return select(wet, available, available != NONE);
 }
 
+// Each side gets at most 2% of the sampled water. Bound both the surface
+// footprint radius and volume-equivalent airborne diameter to 0.2..1 mm.
+fn satellite_volume(volume: f32) -> f32 {
+    return min(0.02 * volume, min(p.cap.x, PI/6.0));
+}
+
+fn splash_axis(id: u32) -> vec2<f32> {
+    let angle = 2.0 * PI * unit(id ^ p.counts.z ^ (7919u*p.counts.w));
+    return vec2<f32>(cos(angle), sin(angle));
+}
+
+fn splash_offset(id: u32, hit: vec4<f32>) -> vec2<f32> {
+    let r = radius(satellite_volume(hit.z), p.cap.x);
+    let reach = max(9.01*r, radius(hit.z, p.cap.x) + 2.0*r);
+    return to_uv(chart(hit.xy), reach * splash_axis(id));
+}
+
+// The primary birth wins over every splash, independent of issue order.
+// Reuse the spent catchment word for two distinct 16-bit regular slots
+// (micro sites are separate). Zero cannot encode a distinct pair.
+fn propose_splash(id: u32, primary: u32, hit: vec4<f32>, diameter_mm: f32) -> u32 {
+    let we = 0.001 * p.fluid.x * diameter_mm * hit.w * hit.w / p.fluid.y;
+    if (we <= 40.0 || satellite_volume(hit.z) < 0.008*max(p.cap.x, PI/6.0)) { return 0u; }
+    let key = scramble(id ^ p.counts.z ^ (7919u*p.counts.w));
+    let a = vacancy_except(key, vec2<u32>(primary));
+    if (a == NONE) { return 0u; }
+    let b = vacancy_except(a + 1u, vec2<u32>(primary, a));
+    if (b == NONE || any(abs(splash_offset(id, hit)) > min(hit.xy, p.extent.xy - hit.xy))) {
+        return 0u;
+    }
+    atomicMin(&nodes[a].offer, SPLASH | id);
+    atomicMin(&nodes[b].offer, SPLASH | id);
+    return a | (b << 16u);
+}
+
+// Both children and the incident ledger use the same post-dispatch test.
+// Losing either election returns the *entire* pair budget to the primary.
+fn won_splash(id: u32) -> bool {
+    let pair = routes[id].y;
+    return pair != 0u && atomicLoad(&nodes[pair & 65535u].offer) == (SPLASH | id)
+        && atomicLoad(&nodes[pair >> 16u].offer) == (SPLASH | id);
+}
+
 @compute @workgroup_size(128)
 fn route_hits(@builtin(global_invocation_id) gid: vec3<u32>) {
     let id = gid.x;
@@ -406,35 +591,82 @@ fn route_hits(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst = route.x;
     }
     if (dst == NONE) { dst = overflow(hit.xy, route.x); }
+    if (p.atlas.x > 0u) {
+        let flight = rain[p.bins.z + id];
+        let speed = max(length(flight.xyz), hit.w);
+        atomicMax(&nodes[dst].max_speed, bitcast<u32>(speed));
+        routes[id].y = propose_splash(id, route.x, hit, flight.w);
+    }
     atomicMax(&nodes[dst].max_volume, bitcast<u32>(hit.z));
     routes[id].x = atomicExchange(&nodes[dst].first_hit, id + 1u);
+}
+
+struct Delivery {
+    hit: vec4<f32>,
+    impulse: vec3<f32>, // incident V * (v_u, v_v, normal speed), mm^3 m/s
+}
+
+fn delivery(id: u32) -> Delivery {
+    var hit = rain[id];
+    if (p.atlas.x == 0u) { return Delivery(hit, vec3<f32>(0.0)); }
+    let velocity = rain[p.bins.z + id].xyz;
+    let impulse = hit.z * vec3<f32>(tangent(chart(hit.xy), velocity), hit.w);
+    // The two radial ejecta have zero net momentum. Their water leaves
+    // exactly this hit; all retained tangential impulse goes to its head.
+    if (won_splash(id)) { hit.z -= 2.0 * satellite_volume(hit.z); }
+    return Delivery(hit, impulse);
+}
+
+// Convert two's-complement limbs to magnitude *before* conversion to
+// float, so even a tiny negative residual after cancellation survives.
+fn signed_total(lo: vec3<u32>, hi: vec3<u32>) -> vec3<f32> {
+    let neg = hi >= vec3<u32>(0x80000000u);
+    let low = select(lo, ~lo + vec3<u32>(1u), neg);
+    let high = select(hi, ~hi + vec3<u32>(lo == vec3<u32>(0u)), neg);
+    let value = 4.0*vec3<f32>(high) + vec3<f32>(low) * (1.0/1073741824.0);
+    return select(value, -value, neg);
 }
 
 // A single hit passes through unchanged. For a list, normalize by the
 // largest volume and use a two-word fixed-point sum for volume and first
 // moments. 31 fraction bits plus 19 count bits for 500k simultaneous hits.
 // This avoids both float atomics and order-dependent reductions.
-fn collect(i: u32) -> vec4<f32> {
+fn collect(i: u32) -> Delivery {
     var link = atomicLoad(&nodes[i].first_hit);
-    if (link == 0u) { return vec4<f32>(0.0); }
-    if (routes[link - 1u].x == 0u) { return rain[link - 1u]; }
+    if (link == 0u) { return Delivery(); }
+    if (routes[link - 1u].x == 0u) { return delivery(link - 1u); }
     let largest = bitcast<f32>(atomicLoad(&nodes[i].max_volume));
     var lo = vec3<u32>(0u);
     var hi = vec3<u32>(0u);
+    var mom_lo = vec3<u32>(0u);
+    var mom_hi = vec3<u32>(0u);
+    var scale = 1.0;
+    if (p.atlas.x > 0u) {
+        scale = max(1.0, bitcast<f32>(atomicLoad(&nodes[i].max_speed)));
+    }
     var speed = 0.0;
     while (link != 0u) {
         let j = link - 1u;
-        let hit = rain[j];
+        let incoming = delivery(j);
+        let hit = incoming.hit;
         let w = (hit.z / largest) * 2147483648.0;
         let add = vec3<u32>(round(vec3<f32>(hit.xy / p.extent.xy, 1.0) * w));
         let sum = lo + add;
         hi += vec3<u32>(sum < lo);
         lo = sum;
+        if (p.atlas.x > 0u) {
+            // Signed Q30, sign-extend each addend and propagate the carry.
+            let q = vec3<i32>(round((incoming.impulse / largest) * (1073741824.0 / scale)));
+            let next = mom_lo + bitcast<vec3<u32>>(q);
+            mom_hi += vec3<u32>(next < mom_lo) - vec3<u32>(q < vec3<i32>(0));
+            mom_lo = next;
+        }
         speed = max(speed, hit.w);
         link = routes[j].x;
     }
     let total = 2.0 * vec3<f32>(hi) + vec3<f32>(lo) * (1.0 / 2147483648.0);
-    return vec4<f32>(p.extent.xy * (total.xy / total.z), largest * total.z, speed);
+    let hit = vec4<f32>(p.extent.xy * (total.xy / total.z), largest * total.z, speed);
+    return Delivery(hit, signed_total(mom_lo, mom_hi) * (largest * scale));
 }
 
 fn fresh(uv: vec2<f32>, volume: f32) -> Bead {
@@ -447,8 +679,13 @@ fn shed_fraction(b: Bead) -> f32 {
     // Release one unstable wavelength per successful vacancy claim.
     // Orphan tracks contract in several steps instead of popping into a
     // single bead at the midpoint. No vacancy => no loss of trail mass.
-    let len = distance(bin_position(b.trail.xy),bin_position(b.body.xy));
-    let wavelength = 4.5*b.trail.w;
+    let track = filament(b);
+    let len = track.x;
+    let wavelength = track.y;
+    if (p.atlas.x > 0u) {
+        if (b.body.z <= 0.0 && (len < 2.0*wavelength || b.trail.z < 0.002)) { return 1.0; }
+        return min(0.5, wavelength / max(1e-8, len));
+    }
     if(b.body.z<=0.0 && (len<1.5*wavelength || b.trail.z<0.002)){return 1.0;}
     return clamp(wavelength/max(1e-8,len),0.14,0.50);
 }
@@ -457,6 +694,46 @@ fn along(b: Bead, t: f32) -> vec2<f32> {
     let a = mix(b.trail.xy, b.history.xy, t);
     let c = mix(b.history.xy, b.body.xy, t);
     return mix(a, c, t);
+}
+
+fn splash_child(i: u32, id: u32) -> Bead {
+    if (!won_splash(id)) { return Bead(); }
+    let hit = rain[id];
+    let side = select(-1.0, 1.0, (routes[id].y & 65535u) == i);
+    let uv = hit.xy + side * splash_offset(id, hit);
+    var b = fresh(uv, satellite_volume(hit.z));
+    let v = side * min(0.55, 0.08*hit.w) * splash_axis(id);
+    b.motion = vec4<f32>(to_uv(chart(uv), v), 1.0, 0.0);
+    return b;
+}
+
+fn receive(i: u32, src: Bead, incoming: Delivery) -> Bead {
+    var b = src;
+    let hit = incoming.hit;
+    let wake = bitcast<f32>(atomicLoad(&nodes[i].wake));
+    if (hit.z <= 0.0 && wake <= 0.0) { return b; }
+    let old = b.body.z;
+    if (hit.z > 0.0) {
+        if (old == 0.0 && b.trail.z == 0.0) {
+            b = fresh(hit.xy, hit.z);
+        } else {
+            // Saturated all-track snapshot: revive the head at the wet end.
+            b.body.z += hit.z;
+            b.body.w = footprint(b.body.z, b.body.w);
+        }
+    }
+    let basis = chart(b.body.xy);
+    let impulse = p.air.w * incoming.impulse.xy;
+    if (hit.z > 0.0) {
+        let v = (old * metric(basis, b.motion.xy) + impulse) / b.body.z;
+        b.motion = vec4<f32>(to_uv(basis, v), b.motion.zw);
+    }
+    // A normal impulse may break static retention but cannot invent a
+    // lateral direction. Gravity/air determine slip on the following step.
+    let kick = 1e-9 * p.fluid.x * (length(impulse) + 0.08*incoming.impulse.z);
+    let hold = pin_force(b.body.w, grain_phase(basis, b.body.xy));
+    if (kick > p.forcing.x * hold || wake > hold) { b.motion.z = 1.0; }
+    return b;
 }
 
 // Read only immutable predictions and completed integer claims. The donor
@@ -470,6 +747,7 @@ fn transfer(i: u32) -> Bead {
         let uv = clamp(along(donor, 0.5 * f), vec2<f32>(0.0), p.extent.xy);
         return fresh(uv, f * donor.trail.z);
     }
+    if (offer != NONE && offer >= SPLASH) { return splash_child(i, offer - SPLASH); }
     let dst = nodes[i].request;
     if (dst != NONE && atomicLoad(&nodes[dst].offer) == (SHED | i)) {
         let f = shed_fraction(b);
@@ -482,7 +760,9 @@ fn transfer(i: u32) -> Bead {
         }
     }
     if (p.bins.z == 0u) {return b;}
-    let hit = collect(i);
+    let incoming = collect(i);
+    if (p.atlas.x > 0u) { return receive(i, b, incoming); }
+    let hit = incoming.hit;
     if (hit.z > 0.0) {
         if (b.body.z == 0.0 && b.trail.z > 0.0) {
             b.trail.z += hit.z;
@@ -528,9 +808,15 @@ fn coalesce(i: u32) -> Bead {
     let volume = b.body.z + other.body.z;
     let f = other.body.z / volume;
     let uv = mix(b.body.xy, other.body.xy, f);
-    let vel = mix(b.motion.xy, other.motion.xy, f);
+    var vel = mix(b.motion.xy, other.motion.xy, f);
+    if (p.atlas.x > 0u) {
+        let a = metric(chart(b.body.xy), b.motion.xy);
+        let c = metric(chart(other.body.xy), other.motion.xy);
+        vel = to_uv(chart(uv), mix(a, c, f));
+    }
     b.motion = vec4<f32>(vel, max(b.motion.z, other.motion.z), 0.0);
     b.body = vec4<f32>(uv, volume, footprint(volume, b.body.w));
+    if (p.atlas.x > 0u) { b.body.w = radius(volume, p.cap.z); }
     b.history.w += 1.0 + other.history.w;
     return b;
 }

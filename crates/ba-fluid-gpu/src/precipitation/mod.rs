@@ -10,12 +10,14 @@ mod params;
 mod receivers;
 mod surface_mesh;
 mod surface_sim;
+mod weather;
 pub use cache::{RAIN_MANIFEST, RainSequence};
 pub use config::{Canopy, RainCamera, RainConfig, RainOptics, RainPreset, presets_json};
 pub use gpu::{PrecipitationField, RainTiming};
 pub use receivers::*;
 pub use surface_mesh::{DropMesh, DropletMesher};
 pub use surface_sim::SurfaceSolver;
+pub use weather::{Substrate, SurfaceWeather, Wiper};
 
 /// Stable, frame-local surface slot. Metric chart coordinates and velocities
 /// are in SI; volumes are in mm³ so even a micro-bead is well conditioned.
@@ -50,4 +52,8 @@ pub struct RainFrame {
     pub water: Vec<[f32; 4]>,
     pub film: Vec<[f32; 4]>,
     pub beads: Vec<Bead>,
+    /// Interleaved cleared fraction and wet fraction, U fastest (RN03 only).
+    pub traces: Vec<[f32; 2]>,
+    /// Nucleation sites: chart UV, optical volume (mm³) and radius (m).
+    pub condensation: Vec<[f32; 4]>,
 }

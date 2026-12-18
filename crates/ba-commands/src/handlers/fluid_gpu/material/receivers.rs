@@ -1,4 +1,7 @@
 //! Optics for closed cap lenses, open wet films and pinned shorelines.
+#[path = "weather.rs"]
+mod weather;
+
 use super::{
     Arg, BeerLambertLiquidShader, R, input, link, link_raw, node,
     rain::{attribute, constant, graph, math, mix_shader},
@@ -55,26 +58,26 @@ impl DropMaterials {
             link(tree, coverage, 2, input(mix, "Fac")?)?;
             Ok((mix, None))
         })?;
-        let mist = graph(3, "mist", &cfg.mist, |tree| {
-            let clear = attribute(tree, "rain_clear", -690., 630.)?;
-            let coverage = math(tree, "MULTIPLY_ADD", -420., 630.)?;
-            coverage.set_bool("use_clamp", true)?;
-            link(tree, clear, 2, coverage.ptr("inputs")?.at(0)?)?;
-            constant(coverage, 1, -cfg.mist)?;
-            constant(coverage, 2, cfg.mist)?;
-            let air = node(tree, "ShaderNodeBsdfTransparent", -200., 400.)?;
-            let fog = node(tree, "ShaderNodeBsdfPrincipled", -200., 190.)?;
-            input(fog, "Thin Wall")?.set_bool("default_value", true)?;
-            scalar(fog, "IOR", 1.333)?;
-            scalar(fog, "Roughness", 0.42)?;
-            scalar(fog, "Transmission Weight", 1.)?;
-            rgb(fog, "Base Color", [1.; 3])?;
-            let mix = mix_shader(tree, air, shadows(tree, fog, [1.; 3])?, 100., 400.)?;
-            link(tree, coverage, 0, input(mix, "Fac")?)?;
-            Ok((mix, None))
-        })?;
+        // Slot 3 is the receiver itself in weather takes, even at zero mist.
+        let pane = if let Some(weather) = &cfg.weather {
+            weather::pane(cfg, weather, &look)?
+        } else {
+            graph(3, "mist", &cfg.mist, |tree| {
+                let coverage = mist_coverage(tree, cfg.mist, -420., 630.)?;
+                let air = node(tree, "ShaderNodeBsdfTransparent", -200., 400.)?;
+                let fog = node(tree, "ShaderNodeBsdfPrincipled", -200., 190.)?;
+                input(fog, "Thin Wall")?.set_bool("default_value", true)?;
+                scalar(fog, "IOR", 1.333)?;
+                scalar(fog, "Roughness", 0.42)?;
+                scalar(fog, "Transmission Weight", 1.)?;
+                rgb(fog, "Base Color", [1.; 3])?;
+                let mix = mix_shader(tree, air, shadows(tree, fog, [1.; 3])?, 100., 400.)?;
+                link(tree, coverage, 0, input(mix, "Fac")?)?;
+                Ok((mix, None))
+            })?
+        };
         Ok(Self {
-            slots: [front, back, trail, mist],
+            slots: [front, back, trail, pane],
             bound: false,
             light: cfg.caustic_light.clone(),
             receiver: cfg.caustic_receiver.clone(),
@@ -96,6 +99,16 @@ impl DropMaterials {
         self.bound = true;
         Ok(())
     }
+}
+
+fn mist_coverage(tree: R, mist: f32, x: f32, y: f32) -> Result<R, String> {
+    let clear = attribute(tree, "rain_clear", x - 270., y)?;
+    let coverage = math(tree, "MULTIPLY_ADD", x, y)?;
+    coverage.set_bool("use_clamp", true)?;
+    link(tree, clear, 2, coverage.ptr("inputs")?.at(0)?)?;
+    constant(coverage, 1, -mist)?;
+    constant(coverage, 2, mist)?;
+    Ok(coverage)
 }
 
 /// Ordinary direct lighting sees the transmitted beam rather than an opaque

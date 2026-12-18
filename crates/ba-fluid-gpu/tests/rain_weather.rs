@@ -1,0 +1,135 @@
+//! Controlled physical boundaries, independent of the rendering camera.
+use ba_fluid_gpu::{
+    gpu_context::GpuContext,
+    precipitation::{Bead, RainConfig, SurfaceDrops, SurfaceSolver, SurfaceWeather},
+};
+use serde_json::json;
+use wgpu::util::DeviceExt;
+
+#[test]
+fn optional_weather_is_strict_and_never_rewrites_older_recipes() {
+    let old =
+        RainConfig::resolve(&json!({"surface_drops":{"preset":"condensation_mist"}})).unwrap();
+    assert!(json!(old)["surface_drops"].get("weather").is_none());
+    for invalid in [
+        json!({"humidity":0}),
+        json!({"wind_z":-70}),
+        json!({"refog_time_s":0}),
+        json!({"surface_velocity":[0,101,0]}),
+        json!({"resolution":[1,512]}),
+        json!({"condensation":100001}),
+        json!({"dry_time_s":-2}),
+        json!({"impact_transfer":1.5}),
+        json!({"wiper":{"pivot_m":[0,0],"radius_m":[1,0.9],"angles_deg":[30,75],"start_s":0,"duration_s":0.5}}),
+        json!({"refog_time":5}),
+    ] {
+        assert!(
+            RainConfig::resolve(&json!({"surface_drops":{"weather":invalid}})).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+fn patch(weather: SurfaceWeather) -> SurfaceDrops {
+    SurfaceDrops {
+        origin: [0.; 3],
+        width_m: 1.,
+        height_m: 1.,
+        count: 128,
+        sliding: 0,
+        weather: Some(weather),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn dew_point_switches_nucleation_from_cold_rim_to_full_glass() {
+    let ctx = GpuContext::acquire().unwrap();
+    let sites = |glass_c| {
+        let cfg = patch(SurfaceWeather {
+            resolution: [128, 96],
+            condensation: 4096,
+            air_c: 20.,
+            humidity: 1.,
+            glass_c,
+            edge_cooling_c: 6.,
+            ..Default::default()
+        });
+        let mut solver = SurfaceSolver::new(ctx.clone(), &cfg, 31).unwrap();
+        solver.write(&vec![Bead::default(); 128]).unwrap();
+        solver.step(1. / 24., [0.; 2], None).unwrap();
+        solver
+            .read_condensation()
+            .unwrap()
+            .into_iter()
+            .filter(|v| v[2] > 0.)
+            .collect::<Vec<_>>()
+    };
+    assert!(sites(28.).is_empty());
+    let rim = sites(22.);
+    let all = sites(13.);
+    assert!(!rim.is_empty() && all.len() > rim.len());
+    // At 20 °C / 100% RH, cooling a 22 °C pane only nucleates within
+    // ln(6 / 2) / 8 of the edge.
+    assert!(
+        rim.iter()
+            .all(|&[u, v, _, _]| u.min(v).min(1. - u).min(1. - v) < 0.14)
+    );
+    assert!(all.iter().all(|v| v[3] > 0. && v[3] <= 0.000801));
+}
+
+#[test]
+fn relative_wind_reverses_the_same_drop_on_a_curved_windshield() {
+    let ctx = GpuContext::acquire().unwrap();
+    let drift = |velocity| {
+        let mut cfg = patch(SurfaceWeather {
+            resolution: [64, 64],
+            surface_velocity: [0., velocity, 0.],
+            ..Default::default()
+        });
+        cfg.tangent_u = [-1., 0., 0.];
+        cfg.tangent_v = [0., -0.6, 0.8];
+        cfg.curvature = 0.18;
+        cfg.wind_gain = 0.4;
+        cfg.receding_deg = 60.;
+        cfg.advancing_deg = 68.;
+        let mut solver = SurfaceSolver::new(ctx.clone(), &cfg, 42).unwrap();
+        let mut beads = vec![Bead::default(); 128];
+        beads[0].body = [0.5, 0.5, 28., 0.003];
+        solver.write(&beads).unwrap();
+        solver.step(1. / 24., [0.; 2], None).unwrap();
+        solver.read().unwrap()[0].motion[1]
+    };
+    assert!(drift(0.) < 0.);
+    assert!(drift(24.) > 0.);
+}
+
+#[test]
+fn splash_debits_the_parent_and_preserves_opposing_momentum() {
+    let ctx = GpuContext::acquire().unwrap();
+    let cfg = patch(SurfaceWeather {
+        resolution: [64, 64],
+        impact_transfer: 1.,
+        ..Default::default()
+    });
+    let mut solver = SurfaceSolver::new(ctx.clone(), &cfg, 42).unwrap();
+    solver.write(&vec![Bead::default(); 128]).unwrap();
+    let rows = [[0.5_f32, 0.5, 14., 12.], [0., 12., 0., 3.]];
+    let buffer = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("normal impact on a bare pane"),
+            contents: bytemuck::cast_slice(&rows),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    solver.step(1. / 24., [0.; 2], Some((&buffer, 1))).unwrap();
+    let state = solver.read().unwrap();
+    let caps: Vec<_> = state.iter().filter(|b| b.body[2] > 0.).collect();
+    assert!(caps.len() >= 3, "{caps:?}");
+    let volume: f32 = caps.iter().map(|b| b.body[2] + b.trail[2]).sum();
+    assert!((volume - 14.).abs() < 1e-4);
+    for axis in 0..2 {
+        let momentum: f32 = caps.iter().map(|b| b.body[2] * b.motion[axis]).sum();
+        assert!(momentum.abs() < 1e-4, "{momentum}");
+    }
+}

@@ -225,6 +225,9 @@ pub struct SurfaceDrops {
     pub caustic_light: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caustic_receiver: Option<String>,
+    /// Enable the mobile receiver, thermal field and material memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather: Option<super::SurfaceWeather>,
 }
 
 impl SurfacePreset {
@@ -264,6 +267,7 @@ impl SurfacePreset {
             glass_contact: false,
             caustic_light: None,
             caustic_receiver: None,
+            weather: None,
         };
         match self {
             Self::GlassRain => base,
@@ -412,7 +416,16 @@ impl SurfaceDrops {
         // mist pane even if the chosen chart needs fewer samples.
         let cols = if s >= 32 { 5 } else { 3 };
         let trail = 2 + (s.div_ceil(2).max(6) - 1) * cols;
-        let pane = if self.mist > 0. { 512 * 512 } else { 0 };
+        self.validate_geometry()?;
+        let pane = if let Some(weather) = &self.weather {
+            weather.validate(self.chart.as_ref())?;
+            let micro = super::surface_mesh::condensate_vertices(weather.condensation, s);
+            weather.resolution[0] * weather.resolution[1] + micro * weather.condensation
+        } else if self.mist > 0. {
+            512 * 512
+        } else {
+            0
+        };
         require(
             self.count * (cap + trail) + pane <= 6_000_000,
             "surface_drops mesh exceeds 6000000 vertices; lower count or subdivisions",
@@ -426,7 +439,7 @@ impl SurfaceDrops {
                 "surface_drops caustic object names must be nonempty, NUL-free and at most 255 bytes",
             )?;
         }
-        self.validate_geometry()
+        Ok(())
     }
 
     fn validate_geometry(&self) -> FluidResult<()> {

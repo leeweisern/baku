@@ -253,9 +253,19 @@ impl PrecipitationField {
         let a = buf("rain empty water", 16, Usage::STORAGE);
         // The raw film force and the two wrapped catchment slots are
         // mutually exclusive. They occupy the same shader binding.
+        let weather = config
+            .surface_drops
+            .as_ref()
+            .is_some_and(|s| s.weather.is_some());
         let hits = buf(
             "rain surface hits",
-            if surface.is_some() { 32 * n } else { 16 },
+            if weather {
+                64 * n
+            } else if surface.is_some() {
+                32 * n
+            } else {
+                16
+            },
             Usage::STORAGE | Usage::COPY_DST,
         );
         let geometry = config
@@ -589,6 +599,12 @@ impl PrecipitationField {
             .map(SurfaceSolver::read)
             .transpose()?
             .unwrap_or_default();
+        let weather = self
+            .surface
+            .as_ref()
+            .map(SurfaceSolver::snapshot)
+            .transpose()?
+            .unwrap_or_default();
         let film = self
             .film
             .as_ref()
@@ -610,6 +626,8 @@ impl PrecipitationField {
             frame,
             streaks,
             beads,
+            traces: weather.traces,
+            condensation: weather.sites,
             water,
             film,
         })
