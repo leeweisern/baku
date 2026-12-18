@@ -519,6 +519,33 @@ fn overflow(uv: vec2<f32>, available: u32) -> u32 {
     let pos = bin_position(uv);
     var best = NONE;
     var dist = 1e30;
+    // Most misses are contested births in sparse parts of the pane. Even
+    // one full scan stalls every lane of its wave. Query the same immutable
+    // hash as capture, this time measuring distance to the swept midpoint.
+    // A cell outside this square is at least `ring` pitches away on one
+    // axis. Thus this early exit is exact, even with hash collisions.
+    if (p.atlas.x > 0u && chart_params.grid.x == 0.0 && p.counts.x >= 512u) {
+        let home = cell_of(pos);
+        for (var ring = 3; ring <= 9; ring += 3) {
+            for (var y = -ring; y <= ring; y++) {
+                for (var x = -ring; x <= ring; x++) {
+                    if (ring > 3 && max(abs(x), abs(y)) <= ring - 3) { continue; }
+                    var link = atomicLoad(&heads[bucket(home + vec3<i32>(x, y, 0))]);
+                    while (link != 0u) {
+                        let j = link - 1u;
+                        let d = nodes[j].centre.xyz - pos;
+                        let d2 = dot(d, d);
+                        if (d2 < dist || (d2 == dist && j < best)) { best = j; dist = d2; }
+                        link = nodes[j].link;
+                    }
+                }
+            }
+            let bound = f32(ring) / p.forcing.w;
+            if (dist < bound * bound) { return best; }
+        }
+        best = NONE;
+        dist = 1e30;
+    }
     var wet = 0u;
     var wet_dist = 1e30;
     for (var i = 0u; i < p.counts.x; i++) {

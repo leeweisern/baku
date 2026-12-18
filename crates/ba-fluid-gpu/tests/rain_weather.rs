@@ -133,3 +133,39 @@ fn splash_debits_the_parent_and_preserves_opposing_momentum() {
         assert!(momentum.abs() < 1e-4, "{momentum}");
     }
 }
+
+#[test]
+fn subpixel_lenses_integrate_area_without_erasing_history_or_affecting_macro() {
+    use ba_fluid_gpu::precipitation::{DropletMesher, RainFrame};
+    let cfg = patch(SurfaceWeather {
+        condensation: 1,
+        resolution: [256, 256],
+        pixel_size_m: 0.001,
+        ..Default::default()
+    });
+    let ctx = GpuContext::acquire().unwrap();
+    let frame = RainFrame {
+        frame: 1,
+        streaks: vec![],
+        beads: vec![],
+        water: vec![],
+        film: vec![],
+        traces: vec![[0., 0.]; 256 * 256],
+        condensation: vec![[0.5, 0.5, 0.02, 0.00025]],
+    };
+    let mesh = DropletMesher::new(ctx.clone(), &cfg)
+        .unwrap()
+        .mesh_frame(&frame)
+        .unwrap();
+    assert!(!mesh.materials.contains(&0));
+    let area = mesh.wet.iter().map(|w| -(1. - w).ln()).sum::<f32>() / (255. * 255.);
+    assert!((area / (std::f32::consts::PI * 0.00025_f32.powi(2)) - 1.).abs() < 0.01);
+    let mut macro_cfg = cfg;
+    macro_cfg.weather.as_mut().unwrap().pixel_size_m = 0.;
+    let close = DropletMesher::new(ctx, &macro_cfg)
+        .unwrap()
+        .mesh_frame(&frame)
+        .unwrap();
+    assert!(close.materials.contains(&0));
+    assert!(close.wet.iter().all(|&w| w == 0.));
+}

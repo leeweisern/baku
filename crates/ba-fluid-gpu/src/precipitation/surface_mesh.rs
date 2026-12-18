@@ -52,6 +52,9 @@ struct MeshParams {
     regular: u32,
     weather: u32,
     climate: [f32; 2],
+    micro_count: u32,
+    unresolved_radius: f32,
+    _padding: [u32; 2],
 }
 
 // One vec4<u32> per regular slot and per *active* nucleation site.
@@ -349,6 +352,10 @@ impl DropletMesher {
             patches.push(p);
         }
         let sides = condensate_sides(sites, self.detail);
+        // Use a shot-wide lower bound, never a per-frame visibility test.
+        // Keep full cap geometry for macro shots (the zero default).
+        let cutoff = self.weather.map_or(0., |w| 0.375 * w.pixel_size_m);
+        let mut integrate = false;
         let [width, height] = self.extent_m;
         for (site, &[u, v, volume, radius]) in condensation.iter().enumerate() {
             // Allow a rounding step when converting the seeded mm to metres.
@@ -364,6 +371,10 @@ impl DropletMesher {
                 ));
             }
             if !active {
+                continue;
+            }
+            if radius < cutoff {
+                integrate = true;
                 continue;
             }
             let p = Patch {
@@ -431,6 +442,9 @@ impl DropletMesher {
                 climate: self
                     .weather
                     .map_or([0.; 2], |w| [w.dew_point_c() - w.glass_c, w.edge_cooling_c]),
+                micro_count: if integrate { sites } else { 0 },
+                unresolved_radius: cutoff,
+                _padding: [0; 2],
             }),
             Usage::UNIFORM,
         );
@@ -459,7 +473,21 @@ impl DropletMesher {
         let positions = output("mesh positions + clearing", bytes, Usage::COPY_SRC);
         let normals = output("mesh normals", bytes, Usage::COPY_SRC);
         let mut enc = device.create_command_encoder(&Default::default());
-        let mask = if self.weather.is_some() {
+        let mask = if integrate {
+            // The trace plane is read-only. A disjoint Q15 area plane is
+            // accumulated alongside it, then sampled by the pane dispatch.
+            let bytes = size_of_val(traces) as u64;
+            let mask = output(
+                "traces and micro coverage",
+                bytes + u64::from(pixels) * 4,
+                Usage::COPY_DST,
+            );
+            self.ctx
+                .queue
+                .write_buffer(&mask, 0, bytemuck::cast_slice(traces));
+            enc.clear_buffer(&mask, bytes, None);
+            mask
+        } else if self.weather.is_some() {
             upload(
                 "surface traces",
                 bytemuck::cast_slice(traces),
@@ -488,8 +516,9 @@ impl DropletMesher {
                 entry(7, &mask),
             ],
         });
+        let area_groups = if integrate { sites.div_ceil(64) } else { 0 };
         for (kernel, groups) in [
-            (&self.drops, slots),
+            (&self.drops, slots + area_groups),
             (&self.mist, pane_vertices.div_ceil(64)),
         ] {
             if groups != 0 {

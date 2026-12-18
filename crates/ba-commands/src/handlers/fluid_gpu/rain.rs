@@ -111,7 +111,16 @@ fn publish(
     seek: Option<(u32, &str)>,
     device: Option<Arc<GpuContext>>,
 ) -> Result<Upload, CommandError> {
-    let mut out = Upload::default();
+    let cfg = &seq.config;
+    let receiver = cfg
+        .surface_drops
+        .as_ref()
+        .filter(|_| seek.is_none_or(|(_, target)| target == "surface_drops"));
+    let weather = receiver.is_some_and(|drops| drops.weather.is_some());
+    let mut out = Upload {
+        condensation: weather.then_some(0),
+        ..Upload::default()
+    };
     if playback == Playback::None {
         return Ok(out);
     }
@@ -119,18 +128,11 @@ fn publish(
     let keyed = playback == Playback::Keyed;
     let last = seek.map_or(seq.last, |(frame, _)| frame);
     let first = if keyed { seq.first } else { last };
-    let cfg = &seq.config;
-    let weather = cfg
-        .surface_drops
-        .as_ref()
-        .is_some_and(|d| d.weather.is_some());
     let started = Instant::now();
     let mut decoded = Duration::ZERO;
     let mut meshing = Duration::ZERO;
     let _slot;
-    let mesher = if let Some(drops) = &cfg.surface_drops
-        && seek.is_none_or(|(_, target)| target == "surface_drops")
-    {
+    let mesher = if let Some(drops) = receiver {
         let device = match device {
             Some(device) => device,
             None => {
@@ -179,8 +181,8 @@ fn publish(
                         let before = Instant::now();
                         let mesh = mesher.mesh_frame(&sample).map_err(|e| e.to_string())?;
                         meshing += before.elapsed();
-                        if weather {
-                            *out.condensation.get_or_insert(0) += sample
+                        if let Some(active) = &mut out.condensation {
+                            *active += sample
                                 .condensation
                                 .iter()
                                 .filter(|site| site[2] > 0.)
@@ -314,6 +316,21 @@ pub(super) fn load(
         ],
         "shallow_water" if seq.config.shallow_water.is_some() => Layer::ShallowWater.attributes(),
         "thin_film" if seq.config.thin_film.is_some() => Layer::ThinFilm.attributes(),
+        "surface_drops"
+            if seq
+                .config
+                .surface_drops
+                .as_ref()
+                .is_some_and(|d| d.weather.is_some()) =>
+        {
+            &[
+                "custom_normal",
+                "rain_clear",
+                "rain_wet",
+                "rain_path_m",
+                "material_index",
+            ]
+        }
         "surface_drops" if seq.config.surface_drops.is_some() => &[
             "custom_normal",
             "rain_clear",
@@ -336,10 +353,6 @@ pub(super) fn load(
         Some((frame, &layer)),
         None,
     )?;
-    let mut attributes = attributes.to_vec();
-    if result.condensation.is_some() {
-        attributes.push("rain_wet");
-    }
     Ok(result.mesh_stats(json!({
         "object": object, "frame": frame, "layer": layer, "attributes": attributes,
         "bounds": result.bounds, "decode_ms": result.decode_ms,

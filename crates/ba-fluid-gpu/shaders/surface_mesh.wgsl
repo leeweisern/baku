@@ -7,6 +7,9 @@ struct MeshParams {
     regular: u32,
     weather: u32,
     climate: vec2<f32>, // dew point minus glass temperature, edge cooling
+    micro_count: u32,
+    unresolved_radius: f32,
+    padding: vec2<u32>,
 }
 @group(0) @binding(2) var<uniform> mesh_info: MeshParams;
 @group(0) @binding(3) var<storage, read> mesh_records: array<vec4<f32>>; // Beads then site bodies
@@ -264,12 +267,38 @@ fn mesh_sweep(bead: Bead, bend: vec2<f32>, lane: u32) {
     }
 }
 
+// Area-filter lenses below 3/4 pixel into the substrate instead of sending
+// closed subpixel shells through Cycles. A bilinear footprint contributes
+// at most 32767 to any vertex: even 100k coincident sites cannot wrap u32.
+fn micro_area(site: u32) {
+    if (site >= mesh_info.micro_count) { return; }
+    let cap = mesh_records[4u * mesh_info.regular + site];
+    if (cap.w <= 0.0 || cap.w >= mesh_info.unresolved_radius) { return; }
+    let dims = mesh_info.dims;
+    let scale = vec2<f32>(dims - vec2<u32>(1u)) / vec2<f32>(chart_params.u.w, chart_params.v.w);
+    let pos = cap.xy * scale;
+    let ij = min(vec2<u32>(pos), dims - vec2<u32>(2u));
+    let f = clamp(pos - vec2<f32>(ij), vec2<f32>(0.0), vec2<f32>(1.0));
+    let jac = chart(cap.xy).uv_scale;
+    let ratio = 3.14159265 * cap.w * cap.w * scale.x * scale.y / (jac.x * jac.y);
+    let start = 2u * dims.x * dims.y + ij.y * dims.x + ij.x;
+    for (var k = 0u; k < 4u; k++) {
+        let corner = vec2<u32>(k & 1u, k >> 1u);
+        let w = select(vec2<f32>(1.0) - f, f, corner != vec2<u32>(0u));
+        let amount = min(1.0, w.x * w.y * ratio);
+        atomicAdd(&mesh_mask[start + corner.x + dims.x * corner.y], u32(round(32767.0 * amount)));
+    }
+}
+
 @compute @workgroup_size(64)
 fn mesh_drops(@builtin(workgroup_id) group_id: vec3<u32>,
               @builtin(num_workgroups) groups: vec3<u32>,
               @builtin(local_invocation_index) lane: u32) {
     let slot = group_id.y * groups.x + group_id.x;
-    if (slot >= mesh_info.slots) { return; }
+    if (slot >= mesh_info.slots) {
+        micro_area((slot - mesh_info.slots) * 64u + lane);
+        return;
+    }
     let job = mesh_jobs[slot];
     let rings = (job.y + 3u) / 4u;
     if (slot >= mesh_info.regular) {
@@ -310,7 +339,12 @@ fn mesh_mist(@builtin(global_invocation_id) id: vec3<u32>) {
         let fog = clamp((mesh_info.climate.x + cooling) / 4.0, 0.0, 1.0);
         let clear = 1.0 - fog * (1.0 - swept);
         mesh_vertex(i, b.origin + b.normal * MIST_BASE, film_normal(b, vec2<i32>(xy)), clear);
-        mesh_normals[i].w = wet_sample(vec2<i32>(xy));
+        var wet = wet_sample(vec2<i32>(xy));
+        if (mesh_info.micro_count != 0u) {
+            let area = f32(atomicLoad(&mesh_mask[2u * dims.x * dims.y + id.x])) / 32767.0;
+            wet = 1.0 - (1.0 - wet) * exp(-area);
+        }
+        mesh_normals[i].w = wet;
         return;
     }
     let coverage = f32(atomicLoad(&mesh_mask[id.x])) / 65535.0;

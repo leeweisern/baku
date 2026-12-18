@@ -7,6 +7,7 @@ use super::{
 use ba_fluid_gpu::precipitation::{Substrate, SurfaceDrops, SurfaceWeather};
 use glam::Vec3;
 
+#[derive(serde::Serialize)]
 struct Finish {
     roughness: [f32; 2],
     wet_gain: f32,
@@ -14,6 +15,14 @@ struct Finish {
     grain_m: f32,
     relief_m: f32,
     brush: Option<[f32; 3]>,
+}
+
+#[derive(serde::Serialize)]
+struct Film {
+    ior: f32,
+    tint: [f32; 3],
+    roughness: f32,
+    height_m: f32,
 }
 
 pub(super) fn pane(
@@ -67,27 +76,16 @@ pub(super) fn pane(
         .num("scale_length")?;
     let [nx, ny] = weather.resolution;
     let pitch = (cfg.width_m / (nx - 1) as f32).min(cfg.height_m / (ny - 1) as f32);
-    // Bound the apparent film slope even on a tightly sampled macro patch.
-    let height = (0.045 * pitch).min(0.000045) / scale;
-    let coat_roughness = cfg.roughness.hypot(0.08).min(0.2);
-    let key = (
-        look,
-        weather.albedo,
-        finish.brush,
-        scale,
-        height,
-        coat_roughness,
-    );
-    graph(6, label, &key, |tree| {
-        let body = solid(
-            tree,
-            &finish,
-            weather.albedo,
-            look,
-            scale,
-            height,
-            coat_roughness,
-        )?;
+    let film = Film {
+        ior: look.ior,
+        tint: look.transmittance(0.0001),
+        roughness: cfg.roughness.hypot(0.08).min(0.2),
+        // The mesh already carries the smooth film normal. Bound extra
+        // relief at the contact line below the width of the glossy lobe.
+        height_m: (0.006 * pitch).min(0.000012),
+    };
+    graph(6, label, &(&finish, &film, weather.albedo, scale), |tree| {
+        let body = solid(tree, &finish, &film, weather.albedo, scale)?;
         Ok((body, None))
     })
 }
@@ -186,15 +184,7 @@ fn bump(tree: R, source: R, distance: f32, y: f32) -> Result<R, String> {
     Ok(bump)
 }
 
-fn solid(
-    tree: R,
-    finish: &Finish,
-    albedo: [f32; 3],
-    look: &BeerLambertLiquidShader,
-    scale: f32,
-    height: f32,
-    coat_roughness: f32,
-) -> Result<R, String> {
+fn solid(tree: R, finish: &Finish, film: &Film, albedo: [f32; 3], scale: f32) -> Result<R, String> {
     let wet = attribute(tree, "rain_wet", -1510., 810.)?;
     let body = node(tree, "ShaderNodeBsdfPrincipled", 60., 520.)?;
     let tint = node(tree, "ShaderNodeMixRGB", -310., 890.)?;
@@ -219,13 +209,13 @@ fn solid(
     } else {
         // As the air/liquid coat grows, the buried dielectric sees liquid
         // instead of air. Avoid adding two full air-interface reflections.
-        let ior = response(tree, wet, [1.50, 1.50 / look.ior], -310., 340.)?;
+        let ior = response(tree, wet, [1.50, 1.50 / film.ior], -310., 340.)?;
         link(tree, ior, 0, input(body, "IOR")?)?;
     }
-    scalar(body, "Coat IOR", look.ior)?;
-    rgb(body, "Coat Tint", look.transmittance(0.0001))?;
+    scalar(body, "Coat IOR", film.ior)?;
+    rgb(body, "Coat Tint", film.tint)?;
     let coat = response(tree, wet, [0., finish.coat], -630., -540.)?;
-    let gloss = response(tree, wet, [0.28, coat_roughness], -310., -770.)?;
+    let gloss = response(tree, wet, [0.28, film.roughness], -310., -770.)?;
     link(tree, coat, 0, input(body, "Coat Weight")?)?;
     link(tree, gloss, 0, input(body, "Coat Roughness")?)?;
 
@@ -235,7 +225,7 @@ fn solid(
     profile.set_str("interpolation_type", "SMOOTHERSTEP")?;
     profile.set_bool("clamp", true)?;
     link(tree, wet, 2, input(profile, "Value")?)?;
-    let film = bump(tree, profile, height, -1060.)?;
-    link(tree, film, 0, input(body, "Coat Normal")?)?;
+    let meniscus = bump(tree, profile, film.height_m / scale, -1060.)?;
+    link(tree, meniscus, 0, input(body, "Coat Normal")?)?;
     Ok(body)
 }
