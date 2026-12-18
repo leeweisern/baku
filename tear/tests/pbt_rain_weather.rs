@@ -416,3 +416,68 @@ fn opposing_splash_pairs_pay_once_under_slot_contention() {
     .seed(0xBA73_0005)
     .check();
 }
+
+#[tear_pbt::test]
+fn a_departed_head_leaves_an_oriented_decaying_track() {
+    if !gpu_available() {
+        return;
+    }
+    let weather = SurfaceWeather {
+        resolution: [257, 65],
+        refog_time_s: 0.4,
+        dry_time_s: 1.5,
+        ..Default::default()
+    };
+    let cfg = SurfaceDrops {
+        tangent_v: [0., 1., 0.],
+        width_m: 0.04,
+        height_m: 0.01,
+        receding_deg: 64.,
+        advancing_deg: 64.,
+        ..pane(weather)
+    };
+    let mut solver = SurfaceSolver::new(GpuContext::acquire().unwrap(), &cfg, 112).unwrap();
+    let cases = r#gen::tuple((
+        r#gen::u32_range(0..=1),
+        r#gen::u32_range(800..=1800),
+        r#gen::u32_range(10..=260),
+    ));
+    property(cases, |_, (reverse, microns, delay)| {
+        let sign = if reverse == 0 { 1. } else { -1. };
+        let a = microns as f32 / 1000.;
+        let h = a * (0.5 * cfg.angle_rad()).tan();
+        let volume = PI * h * (3. * a * a + h * h) / 6.;
+        solver
+            .write(&[Bead {
+                body: [0.02, 0.005, volume, 0.001 * a],
+                motion: [sign * 6., 0., 1., 0.],
+                ..Default::default()
+            }])
+            .unwrap();
+        solver.step(0.05, [0.; 2], None).unwrap();
+        let drained = solver.read().unwrap()[0];
+        prop_assert_eq!(drained.body[2], 0.);
+        prop_assert!(drained.trail[2] > 0. && drained.trail[2] < volume);
+        let sample = |delta: i32| (32 * 257 + 128 + delta * sign as i32) as usize;
+        let before = solver.read_traces().unwrap();
+        prop_assert_eq!(before[sample(-48)], [0.; 2]);
+        let tail = before[sample(32)];
+        let head = before[sample(96)];
+        prop_assert!(tail[0] > 0.99 && head[0] > 0.99);
+        prop_assert!(head[1] > tail[1] && tail[1] > 0.);
+        solver.step(delay as f32 * 0.001, [0.; 2], None).unwrap();
+        let after = solver.read_traces().unwrap();
+        for (new, old) in after.iter().flatten().zip(before.iter().flatten()) {
+            prop_assert!(new.is_finite() && *new >= 0. && new <= old && *old <= 1.);
+        }
+        prop_assert!(after[sample(96)][1] < head[1]);
+        prop_assert!(after[sample(96)][1] > after[sample(32)][1]);
+    })
+    .example((0, 800, 100))
+    .example((1, 1800, 250))
+    .runs(12)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-RAIN-TRACK-ORIENTATION")
+    .seed(0xBA73_0006)
+    .check();
+}

@@ -4,9 +4,11 @@
 //! the input population outside the timer: otherwise the benchmark gets
 //! cheaper every time a head coalesces, pins or exits the receiver. The
 //! measured path starts at the same GPU hit planes that precipitation writes.
+//! Append `-- --wet` to measure the next step on an already marked pane,
+//! with recovery and a moving wiper. Active counts can change in this mode.
 use ba_fluid_gpu::{
     gpu_context::GpuContext,
-    precipitation::{Bead, SurfaceDrops, SurfaceSolver, SurfaceWeather},
+    precipitation::{Bead, SurfaceDrops, SurfaceSolver, SurfaceWeather, Wiper},
 };
 use serde_json::json;
 use std::{
@@ -22,6 +24,7 @@ const STEPS: usize = 48;
 const DT: f32 = 1. / 24.;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let wet_start = std::env::args_os().nth(1).is_some_and(|arg| arg == "--wet");
     let ctx = GpuContext::acquire()?;
     let cfg = SurfaceDrops {
         width_m: 1.6,
@@ -37,6 +40,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             surface_velocity: [0., 17., 0.],
             condensation: SITES,
             resolution: [512, 320],
+            wiper: wet_start.then_some(Wiper {
+                pivot_m: [0.8, 0.02],
+                radius_m: [0.06, 0.78],
+                angles_deg: [3., 177.],
+                start_s: 0.,
+                duration_s: 0.4,
+            }),
             ..Default::default()
         }),
         ..Default::default()
@@ -82,6 +92,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             rows[i + IMPACTS] = [1.4, -16., -6., d];
         }
         sim.write(&initial)?;
+        if wet_start {
+            // Precondition with the preceding exposure's contacts. The
+            // first warm-up sees the freshly zeroed impact buffer.
+            sim.step(DT, [1.4, 1.], Some((&buffer, IMPACTS as u32)))?;
+        }
         ctx.queue
             .write_buffer(&buffer, 0, bytemuck::cast_slice(&rows));
         ctx.queue.submit([]);
@@ -118,6 +133,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         json!({
             "name":ctx.summary.name,"backend":ctx.summary.backend,
             "frames":STEPS,"movers":MOVERS,"sites":SITES,"impacts":IMPACTS,"capacity":cfg.count,
+            "preconditioned_wiper":wet_start,
             "active_after":active,"coalescences":merges,"nucleated":nucleated,"wet_points":wet,
             "gpu_ms":mean(&gpu),"p95_gpu_ms":gpu[45],"wall_ms":mean(&wall),"p95_wall_ms":wall[45],
             "million_inputs_s":(MOVERS + SITES as usize + IMPACTS) as f64 / (1e3 * mean(&gpu))
