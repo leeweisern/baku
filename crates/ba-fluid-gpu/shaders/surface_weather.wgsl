@@ -47,12 +47,14 @@ fn weather_wipe(uv: vec2<f32>, pitch: vec2<f32>) -> f32 {
 fn heal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.atlas.x * p.atlas.y) { return; }
+    let deficit = weather_load(2u * i);
+    let film = weather_load(2u * i + 1u);
+    if (p.arc.z == 0.0 && deficit == 0.0 && film == 0.0) { return; }
     let pitch = p.extent.xy / vec2<f32>(p.atlas.xy - vec2<u32>(1u));
     let uv = vec2<f32>(f32(i % p.atlas.x), f32(i / p.atlas.x)) * pitch;
     // Clear is the deficit from local thermal equilibrium. The host supplies
     // exp(-dt/tau) separately for each field; never diffuse across writers.
-    var clear = weather_load(2u * i) * p.climate.z;
-    let film = weather_load(2u * i + 1u);
+    var clear = deficit * p.climate.z;
     var dry = p.climate.w;
     if (film > 0.0 && dry > 0.0 && dry < 1.0 && any(p.air.xyz != vec3<f32>(0.0))) {
         // The upwind edge dries faster, monotonically down to the still-air

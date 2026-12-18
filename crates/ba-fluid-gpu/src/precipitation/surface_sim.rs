@@ -95,6 +95,7 @@ impl Params {
 struct Clock {
     queries: wgpu::QuerySet,
     ticks: Buffer,
+    fence: bool,
 }
 
 impl Clock {
@@ -116,10 +117,14 @@ impl Clock {
         let ticks = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label,
             size: 16,
-            usage: Usage::QUERY_RESOLVE | Usage::COPY_SRC,
+            usage: Usage::QUERY_RESOLVE | Usage::COPY_SRC | Usage::COPY_DST,
             mapped_at_creation: false,
         });
-        Some(Self { queries, ticks })
+        Some(Self {
+            queries,
+            ticks,
+            fence: ctx.summary.backend.eq_ignore_ascii_case("vulkan"),
+        })
     }
 }
 
@@ -349,7 +354,7 @@ impl SurfaceSolver {
                     wgpu::ComputePassTimestampWrites {
                         query_set: &clock.queries,
                         beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: Some(1),
+                        end_of_pass_write_index: (!clock.fence).then_some(1),
                     }
                 }),
             });
@@ -372,6 +377,23 @@ impl SurfaceSolver {
                 pass.set_pipeline(nucleate);
                 pass.dispatch_workgroups(self.params.atlas[2].div_ceil(128), 1, 1);
             }
+        }
+        if let Some(clock) = self.clock.as_ref().filter(|clock| clock.fence) {
+            // On Vulkan a pass timestamp alone may only bracket dispatch
+            // issue. Establish a write -> copy dependency on both outputs
+            // before the stop marker; these two words are never mapped.
+            encoder.copy_buffer_to_buffer(&self.beads, 0, &clock.ticks, 0, 4);
+            if self.weather.is_some() {
+                encoder.copy_buffer_to_buffer(&self.state, 0, &clock.ticks, 4, 4);
+            }
+            let _stop = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("surface completion marker"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &clock.queries,
+                    beginning_of_pass_write_index: Some(1),
+                    end_of_pass_write_index: None,
+                }),
+            });
         }
         self.ctx.queue.submit(Some(encoder.finish()));
         Ok(())

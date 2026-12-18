@@ -416,7 +416,19 @@ impl GpuContext {
             });
         encoder.copy_buffer_to_buffer(src, 0, &staging, 0, copy_size);
         self.queue.submit(Some(encoder.finish()));
+        self.with_staging_bytes(&staging, copy_size, |view| {
+            decode(&view[..output_len.min(view.len())])
+        })
+    }
 
+    /// Map an already submitted staging copy, e.g. several disjoint mesh
+    /// columns recorded in the same encoder as their producing dispatch.
+    pub(crate) fn with_staging_bytes<T>(
+        &self,
+        staging: &wgpu::Buffer,
+        copy_size: u64,
+        decode: impl FnOnce(&[u8]) -> FluidResult<T>,
+    ) -> FluidResult<T> {
         let slice = staging.slice(..copy_size);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -473,7 +485,7 @@ impl GpuContext {
                 "mapped range of {copy_size} bytes was unavailable: {error}"
             ))
         })?;
-        let result = decode(&view[..output_len.min(view.len())]);
+        let result = decode(&view);
         drop(view);
         staging.unmap();
         result

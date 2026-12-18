@@ -267,7 +267,7 @@ fn mesh_sweep(bead: Bead, bend: vec2<f32>, lane: u32) {
     }
 }
 
-// Area-filter lenses below 3/4 pixel into the substrate instead of sending
+// Area-filter lenses smaller than a pixel into the substrate instead of sending
 // closed subpixel shells through Cycles. A bilinear footprint contributes
 // at most 32767 to any vertex: even 100k coincident sites cannot wrap u32.
 fn micro_area(site: u32) {

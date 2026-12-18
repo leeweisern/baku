@@ -6,7 +6,7 @@ use crate::{
     capillary::{dispatch_sheet, entry, storage},
     gpu_context::GpuContext,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wgpu::{BufferUsages as Usage, util::DeviceExt as _};
 
 const MAX_VERTICES: u32 = 6_000_000;
@@ -176,7 +176,13 @@ impl Patch {
     }
 }
 
-/// A reusable pair of pipelines and static chart bindings for one receiver.
+struct MeshBuffers {
+    positions: wgpu::Buffer,
+    normals: wgpu::Buffer,
+    staging: wgpu::Buffer,
+}
+
+/// Pipelines, static chart bindings and reusable output spans for a receiver.
 pub struct DropletMesher {
     ctx: Arc<GpuContext>,
     mapping: Mapping,
@@ -188,6 +194,7 @@ pub struct DropletMesher {
     pane: [u32; 2],
     extent_m: [f32; 2],
     weather: Option<SurfaceWeather>,
+    buffers: Mutex<Option<MeshBuffers>>,
 }
 
 fn pane_size(cfg: &SurfaceDrops) -> [u32; 2] {
@@ -266,6 +273,7 @@ impl DropletMesher {
             pane: pane_size(cfg),
             extent_m: [cfg.width_m, cfg.height_m],
             weather: cfg.weather,
+            buffers: Mutex::default(),
         })
     }
 
@@ -354,7 +362,7 @@ impl DropletMesher {
         let sides = condensate_sides(sites, self.detail);
         // Use a shot-wide lower bound, never a per-frame visibility test.
         // Keep full cap geometry for macro shots (the zero default).
-        let cutoff = self.weather.map_or(0., |w| 0.375 * w.pixel_size_m);
+        let cutoff = self.weather.map_or(0., |w| 0.5 * w.pixel_size_m);
         let mut integrate = false;
         let [width, height] = self.extent_m;
         for (site, &[u, v, volume, radius]) in condensation.iter().enumerate() {
@@ -403,7 +411,7 @@ impl DropletMesher {
             .ctx
             .summary
             .max_storage_buffer_binding_size
-            .min(self.ctx.summary.max_buffer_size);
+            .min(self.ctx.summary.max_buffer_size / 2);
         let record_bytes = size_of_val(beads) + size_of_val(condensation);
         let required = bytes
             .max(record_bytes as u64)
@@ -454,8 +462,23 @@ impl DropletMesher {
         let records = if condensation.is_empty() {
             upload("mesh beads", bead_bytes, Usage::STORAGE)
         } else {
-            let packed = [bead_bytes, bytemuck::cast_slice(condensation)].concat();
-            upload("mesh beads and sites", &packed, Usage::STORAGE)
+            let packed = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh beads and sites"),
+                size: record_bytes as u64,
+                usage: Usage::STORAGE,
+                mapped_at_creation: true,
+            });
+            {
+                let mut data = packed
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .map_err(|e| FluidError::GpuExecution(format!("mesh upload: {e}")))?;
+                data.slice(..bead_bytes.len()).copy_from_slice(bead_bytes);
+                data.slice(bead_bytes.len()..)
+                    .copy_from_slice(bytemuck::cast_slice(condensation));
+            }
+            packed.unmap();
+            packed
         };
         let jobs = upload(
             "mesh patches",
@@ -470,8 +493,28 @@ impl DropletMesher {
                 mapped_at_creation: false,
             })
         };
-        let positions = output("mesh positions + clearing", bytes, Usage::COPY_SRC);
-        let normals = output("mesh normals", bytes, Usage::COPY_SRC);
+        // One producer owns these spans until its completed transfer is
+        // unmapped. Typical keyed sequences allocate only on their first frame.
+        let mut buffers = self
+            .buffers
+            .lock()
+            .map_err(|_| FluidError::GpuExecution("surface mesh buffer lock poisoned".into()))?;
+        if buffers.as_ref().is_some_and(|b| b.positions.size() < bytes) {
+            *buffers = None;
+        }
+        let storage = buffers.get_or_insert_with(|| {
+            let capacity = bytes.next_power_of_two().min(limit & !15).max(bytes);
+            MeshBuffers {
+                positions: output("mesh positions + clearing", capacity, Usage::COPY_SRC),
+                normals: output("mesh normals", capacity, Usage::COPY_SRC),
+                staging: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("paired surface readback"),
+                    size: 2 * capacity,
+                    usage: Usage::MAP_READ | Usage::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            }
+        });
         let mut enc = device.create_command_encoder(&Default::default());
         let mask = if integrate {
             // The trace plane is read-only. A disjoint Q15 area plane is
@@ -511,8 +554,8 @@ impl DropletMesher {
                 entry(2, &params),
                 entry(3, &records),
                 entry(4, &jobs),
-                entry(5, &positions),
-                entry(6, &normals),
+                entry(5, &storage.positions),
+                entry(6, &storage.normals),
                 entry(7, &mask),
             ],
         });
@@ -528,6 +571,8 @@ impl DropletMesher {
                 dispatch_sheet(&mut pass, groups);
             }
         }
+        enc.copy_buffer_to_buffer(&storage.positions, 0, &storage.staging, 0, bytes);
+        enc.copy_buffer_to_buffer(&storage.normals, 0, &storage.staging, bytes, bytes);
         self.ctx.queue.submit(Some(enc.finish()));
 
         if pane_vertices != 0 {
@@ -552,25 +597,30 @@ impl DropletMesher {
             mesh.pane(offset, nx, ny);
         }
         debug_assert_eq!(mesh.indices.len(), 3 * triangles as usize);
-        self.ctx.with_buffer_bytes(&positions, bytes, |data| {
-            for row in data.as_chunks::<16>().0 {
-                let [x, y, z, clear] = bytemuck::pod_read_unaligned::<[f32; 4]>(row);
-                mesh.positions.push([x, y, z]);
-                mesh.clear.push(clear);
-            }
-            Ok(())
-        })?;
-        self.ctx.with_buffer_bytes(&normals, bytes, |data| {
-            // The disjoint pane and lens spans share the fourth lane.
-            for (i, row) in data.as_chunks::<16>().0.iter().enumerate() {
-                let [x, y, z, w] = bytemuck::pod_read_unaligned::<[f32; 4]>(row);
-                mesh.normals.push([x, y, z]);
-                let pane = i >= offset as usize;
-                mesh.path_m.push(if pane { 0. } else { w });
-                mesh.wet.push(if pane { w } else { 0. });
-            }
-            Ok(())
-        })?;
+        let result = self
+            .ctx
+            .with_staging_bytes(&storage.staging, 2 * bytes, |data| {
+                let (positions, normals) = data.split_at(bytes as usize);
+                for row in positions.as_chunks::<16>().0 {
+                    let [x, y, z, clear] = bytemuck::pod_read_unaligned::<[f32; 4]>(row);
+                    mesh.positions.push([x, y, z]);
+                    mesh.clear.push(clear);
+                }
+                // The disjoint pane and lens spans share the fourth lane.
+                for (i, row) in normals.as_chunks::<16>().0.iter().enumerate() {
+                    let [x, y, z, w] = bytemuck::pod_read_unaligned::<[f32; 4]>(row);
+                    mesh.normals.push([x, y, z]);
+                    let pane = i >= offset as usize;
+                    mesh.path_m.push(if pane { 0. } else { w });
+                    mesh.wet.push(if pane { w } else { 0. });
+                }
+                Ok(())
+            });
+        if let Err(e) = result {
+            // Never reuse a mapping whose callback may still be pending.
+            *buffers = None;
+            return Err(e);
+        }
         Ok(mesh)
     }
 }
