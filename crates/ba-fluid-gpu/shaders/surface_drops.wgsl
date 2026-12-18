@@ -322,21 +322,41 @@ fn advance(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicStore(&nodes[i].wake, 0u);
     }
     nodes[i].request = NONE;
-    if (src.body.z <= 0.0) {
+    let orphan = src.body.z <= 0.0;
+    if (orphan) {
         if (src.trail.z <= 0.0) {
             atomicOr(&heads[p.bins.x + i / 32u], 1u << (i & 31u));
             atomicOr(&heads[p.bins.y - p.bins.w + i / 1024u], 1u << ((i / 32u) & 31u));
         }
         predicted[i] = src;
-        return;
+        if (src.trail.z <= 0.0 || p.arc.z == 0.0) { return; }
     }
     let basis = chart(src.body.xy);
-    var b = drift(i, src, basis);
-    if (p.atlas.x > 0u) { b = weather_step(src, b, basis); }
+    var b = src;
+    if (orphan) {
+        // A detached filament still owns water. Test its tips and centre
+        // before permitting any pinch-off behind a passing blade.
+        for (var k = 0u; k < 3u; k++) {
+            let uv = along(src, 0.5 * f32(k));
+            var film = src;
+            film.body = vec4<f32>(uv, 0.0, src.trail.w);
+            b = weather_step(film, film, chart(uv));
+            if (b.body.z > 0.0) { break; }
+        }
+        if (b.body.z == 0.0) { return; }
+    } else {
+        b = drift(i, src, basis);
+        if (p.atlas.x > 0u) { b = weather_step(src, b, basis); }
+    }
     predicted[i] = b;
-    let start = select(vec3<f32>(src.body.xy, 0.0), basis.origin, chart_params.grid.x > 0.0);
+    var start = select(vec3<f32>(src.body.xy, 0.0), basis.origin, chart_params.grid.x > 0.0);
     var delta = vec3<f32>(0.0);
-    if(any(src.body.xy != b.body.xy)){
+    if (p.arc.z > 0.0 && b.trail.z == 0.0 && (orphan || any(src.body.xy != b.body.xy))) {
+        // The blade collected this water on its arc. Only the new ridge
+        // can collide: the straight chord would cross the cleared sector,
+        // steal unrelated beads and scan thousands of empty hash cells.
+        start = bin_position(b.body.xy);
+    } else if(any(src.body.xy != b.body.xy)){
         delta = bin_position(clamp(b.body.xy, vec2<f32>(0.0), p.extent.xy)) - start;
     }
     let mid = start + 0.5 * delta;
@@ -526,7 +546,7 @@ fn overflow(uv: vec2<f32>, available: u32) -> u32 {
     // axis. Thus this early exit is exact, even with hash collisions.
     if (p.atlas.x > 0u && chart_params.grid.x == 0.0 && p.counts.x >= 512u) {
         let home = cell_of(pos);
-        for (var ring = 3; ring <= 9; ring += 3) {
+        for (var ring = 3; ring <= 24; ring += 3) {
             for (var y = -ring; y <= ring; y++) {
                 for (var x = -ring; x <= ring; x++) {
                     if (ring > 3 && max(abs(x), abs(y)) <= ring - 3) { continue; }

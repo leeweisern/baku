@@ -169,3 +169,38 @@ fn subpixel_lenses_integrate_area_without_erasing_history_or_affecting_macro() {
     assert!(close.materials.contains(&0));
     assert!(close.wet.iter().all(|&w| w == 0.));
 }
+
+#[test]
+fn wiper_collects_detached_water_at_the_lip_without_merging_across_the_chord() {
+    use ba_fluid_gpu::precipitation::Wiper;
+    let cfg = patch(SurfaceWeather {
+        wiper: Some(Wiper {
+            pivot_m: [0.5, 0.5],
+            radius_m: [0.25, 0.45],
+            angles_deg: [0., 90.],
+            start_s: 0.,
+            duration_s: 1. / 24.,
+        }),
+        resolution: [65, 65],
+        ..Default::default()
+    });
+    let mut sim = SurfaceSolver::new(GpuContext::acquire().unwrap(), &cfg, 7).unwrap();
+    let mut slots = vec![Bead::default(); 128];
+    slots[0] = Bead {
+        body: [0.79, 0.52, 0., 0.],
+        trail: [0.80, 0.504, 0.55, 0.0004],
+        history: [0.80, 0.508, 0.0006, 0.],
+        ..Default::default()
+    };
+    // This cap lies inside the unswept hub hole on the chord between
+    // 0 and 90 degrees. It must not join the ridge.
+    slots[1].body = [0.65, 0.65, 0.1, 0.00045];
+    sim.write(&slots).unwrap();
+    sim.step(1. / 24., [0.; 2], None).unwrap();
+    let after = sim.read().unwrap();
+    assert!((after[0].body[0] - 0.5).abs() < 0.002 && after[0].body[1] > 0.78);
+    assert_eq!(after[0].trail[2], 0.);
+    assert_eq!(after[0].body[2], 0.55);
+    assert_eq!(after[1].body[2], 0.1);
+    assert_eq!(after.iter().filter(|b| b.body[2] > 0.).count(), 2);
+}

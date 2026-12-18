@@ -416,7 +416,7 @@ impl DropletMesher {
         let required = bytes
             .max(record_bytes as u64)
             .max(size_of_val(patches.as_slice()) as u64)
-            .max(size_of_val(traces) as u64);
+            .max(size_of_val(traces) as u64 + if integrate { 4 * u64::from(pixels) } else { 0 });
         if required > limit {
             return Err(FluidError::BufferOverflow {
                 kind: "surface mesh binding",
