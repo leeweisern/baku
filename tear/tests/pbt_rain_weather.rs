@@ -353,3 +353,66 @@ fn rain_cache_seeks_preserve_traces_and_site_growth_across_a_reversed_stroke() {
     .seed(0xBA73_0004)
     .check();
 }
+
+#[tear_pbt::test]
+fn opposing_splash_pairs_pay_once_under_slot_contention() {
+    if !gpu_available() {
+        return;
+    }
+    // Too few vacancies for most bursts: children either win as a pair
+    // or leave their shared budget at the original catchment.
+    const SLOTS: usize = 17;
+    let weather = SurfaceWeather {
+        resolution: [48, 48],
+        impact_transfer: 0.4,
+        ..Default::default()
+    };
+    let cfg = SurfaceDrops {
+        count: SLOTS as u32,
+        ..pane(weather)
+    };
+    let mut solver = SurfaceSolver::new(GpuContext::acquire().unwrap(), &cfg, 663).unwrap();
+    let flight = r#gen::tuple((r#gen::u32_range(1600..=4000), r#gen::i32_range(-40..=40)));
+    property(r#gen::vec(flight, 1..=49), |_, shots| {
+        let mut expected = [0_f32; 3];
+        let hits = shots
+            .into_iter()
+            .map(|(microns, slope)| {
+                let d = microns as f32 * 0.001;
+                let volume = PI / 6. * d.powi(3);
+                let vx = slope as f32 * 0.1;
+                let vz = -4.;
+                expected[0] += volume;
+                expected[1] += volume * vx * weather.impact_transfer;
+                expected[2] += volume * vz * weather.impact_transfer;
+                [0.5, 0.5, volume, 9., vx, 9., vz, d]
+            })
+            .collect::<Vec<_>>();
+        let mut expose = || {
+            solver.write(&[Bead::default(); SLOTS]).unwrap();
+            solver.step_weather_hits(1. / 24., [0.; 2], &hits).unwrap();
+            solver.read().unwrap()
+        };
+        let caps = expose();
+        prop_assert_eq!(caps.as_slice(), expose().as_slice());
+        let mut actual = [0_f32; 3];
+        for cap in &caps {
+            check_bead(cap);
+            actual[0] += cap.body[2];
+            actual[1] += cap.body[2] * cap.motion[0];
+            actual[2] += cap.body[2] * cap.motion[1];
+        }
+        for (output, input) in actual.into_iter().zip(expected) {
+            prop_assert!(
+                (output - input).abs() < 2e-5 * expected[0],
+                "actual={actual:?} expected={expected:?}"
+            );
+        }
+    })
+    .example(vec![(2100, -15); 49])
+    .runs(16)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-RAIN-SPLASH-BUDGET")
+    .seed(0xBA73_0005)
+    .check();
+}
