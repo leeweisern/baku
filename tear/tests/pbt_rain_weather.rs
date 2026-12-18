@@ -287,3 +287,69 @@ fn bare_pane_collects_mass_and_the_retained_tangential_impulse_once() {
     .seed(0xBA73_0003)
     .check();
 }
+
+#[tear_pbt::test]
+fn rain_cache_seeks_preserve_traces_and_site_growth_across_a_reversed_stroke() {
+    use ba_fluid_gpu::precipitation::{PrecipitationField, RainConfig, RainSequence};
+    if !gpu_available() {
+        return;
+    }
+    let weather = SurfaceWeather {
+        resolution: [81, 57],
+        condensation: 1025,
+        wiper: Some(Wiper {
+            pivot_m: [0.5, 0.5],
+            radius_m: [0.07, 0.44],
+            angles_deg: [240., 100.],
+            start_s: 0.125,
+            duration_s: 0.25,
+        }),
+        ..Default::default()
+    };
+    let cfg = RainConfig {
+        drops: 4096,
+        domain_min: [-1., -1., 0.],
+        domain_max: [1., 1., 2.],
+        wind: [0.8, 3.],
+        surface_drops: Some(SurfaceDrops {
+            count: 513,
+            sliding: 120,
+            origin: [-0.5, 0.1, 0.25],
+            curvature: 0.16,
+            preroll_frames: 1,
+            ..pane(weather)
+        }),
+        ..Default::default()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    RainSequence::bake(&cfg, 2, 13, path, || false).unwrap();
+    let cache = RainSequence::open(path).unwrap();
+    let mut field = PrecipitationField::new(cfg).unwrap();
+    // Generate requests rather than randomising the seed on every step.
+    // Backward jumps must reset the blade, the thermal age and the active heads.
+    property(r#gen::vec(r#gen::u32_range(2..=13), 2..=6), |_, order| {
+        for frame in order {
+            let from_disk = cache.load(path, frame).unwrap();
+            let replay = field.frame(frame).unwrap();
+            prop_assert!(from_disk == replay, "diverged at frame {frame}");
+            prop_assert!(
+                replay
+                    .traces
+                    .iter()
+                    .flatten()
+                    .all(|v| (0.0..=1.).contains(v))
+            );
+            prop_assert!(replay.condensation.iter().flatten().all(|v| v.is_finite()));
+            for b in &replay.beads {
+                check_bead(b);
+            }
+        }
+    })
+    .example(vec![2, 7, 13, 3, 3, 12])
+    .runs(5)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-RAIN-WEATHER-SEEK")
+    .seed(0xBA73_0004)
+    .check();
+}
