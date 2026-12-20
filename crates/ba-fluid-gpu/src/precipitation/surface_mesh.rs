@@ -279,12 +279,12 @@ impl DropletMesher {
 
     /// Mesh a cached or live exposure, including its optical weather state.
     pub fn mesh_frame(&self, frame: &RainFrame) -> FluidResult<DropMesh> {
-        self.build_mesh(&frame.beads, &frame.traces, &frame.condensation, |_| {})
+        self.build_mesh(&frame.beads, &frame.traces, &frame.condensation, |_, _| {})
     }
 
     /// Build even a partial snapshot for a receiver without weather.
     pub fn mesh(&self, beads: &[Bead]) -> FluidResult<DropMesh> {
-        self.build_mesh(beads, &[], &[], |_| {})
+        self.build_mesh(beads, &[], &[], |_, _| {})
     }
 
     /// Keep the condensation clearing mask on-device. Ordinary mesh output
@@ -295,8 +295,8 @@ impl DropletMesher {
         beads: &[Bead],
     ) -> FluidResult<(DropMesh, Option<crate::interop::Atlas>)> {
         let mut atlas = None;
-        let mesh = self.build_mesh(beads, &[], &[], |positions| {
-            atlas = crate::interop::Atlas::mask(&self.ctx, positions, self.pane);
+        let mesh = self.build_mesh(beads, &[], &[], |positions, bytes| {
+            atlas = crate::interop::Atlas::mask(&self.ctx, positions, bytes, self.pane);
         })?;
         Ok((mesh, atlas))
     }
@@ -306,7 +306,7 @@ impl DropletMesher {
         beads: &[Bead],
         traces: &[[f32; 2]],
         condensation: &[[f32; 4]],
-        publish: impl FnOnce(&wgpu::Buffer),
+        publish: impl FnOnce(&wgpu::Buffer, u64),
     ) -> FluidResult<DropMesh> {
         if beads.len() > self.capacity as usize {
             return Err(FluidError::InvalidGeometry(
@@ -576,7 +576,7 @@ impl DropletMesher {
         self.ctx.queue.submit(Some(enc.finish()));
 
         if pane_vertices != 0 {
-            publish(&positions);
+            publish(&storage.positions, bytes);
         }
 
         // Build indices concurrently with tessellation. Each lens has a

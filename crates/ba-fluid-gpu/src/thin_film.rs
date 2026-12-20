@@ -467,7 +467,7 @@ impl ThinFilmSolver {
         } else {
             &self.state_b
         };
-        crate::interop::Atlas::mask(&self.ctx, front, self.config.resolution)
+        crate::interop::Atlas::mask(&self.ctx, front, front.size(), self.config.resolution)
     }
 
     /// Read the active per-cell `[h, q_u, q_v, wet]` state from GPU.

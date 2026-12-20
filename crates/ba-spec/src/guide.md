@@ -425,7 +425,7 @@ physics
   Opt in with surface_drops.weather:{surface_velocity:[0,12,0],wind_z:0,condensation:1500,
     humidity:0.85,glass_c:14,refog_time_s:2,dry_time_s:5,substrate:"glass"}. Set mist:0.4 on
   surface_drops for visible haze. For a +Y car use tangent_u:[-1,0,0], tangent_v:[0,-0.6,0.8].
-  Paint, metal or porous substrates shade wet paths directly. See ba-fluid-gpu/docs/RAIN-SURFACES.md.
+  Paint, metal or porous substrates shade wet paths directly. See the rain_weather example in ba-fluid-gpu.
   See ba describe fluid.solve for curved panes.
   Rain frames are absolute from 1. drops (--particles) sets the airborne budget; rate_mm_hr sets
   intensity. Use camera for clipping and canopies for shelter (XY bounds, Z height in metres).

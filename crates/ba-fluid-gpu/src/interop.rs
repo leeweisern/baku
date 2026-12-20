@@ -147,14 +147,20 @@ impl Atlas {
 
     /// Pack the final width*height vec4s of a field. Condensation panels
     /// follow the lens vertices in the tessellator's output allocation.
-    pub(crate) fn mask(ctx: &GpuContext, samples: &wgpu::Buffer, size: [u32; 2]) -> Option<Self> {
+    pub(crate) fn mask(
+        ctx: &GpuContext,
+        samples: &wgpu::Buffer,
+        used: u64,
+        size: [u32; 2],
+    ) -> Option<Self> {
         let [width, height] = size;
         let count = width.checked_mul(height)?;
         let bytes = u64::from(count) * 16;
         if width < 2
             || height < 2
-            || bytes > samples.size()
-            || !samples.size().is_multiple_of(16)
+            || bytes > used
+            || used > samples.size()
+            || !used.is_multiple_of(16)
             || count.div_ceil(128) > ctx.device.limits().max_compute_workgroups_per_dimension
         {
             return None;
@@ -180,7 +186,12 @@ impl Atlas {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: samples.as_entire_binding(),
+                            // Pooled meshes may have unused capacity after the pane.
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: samples,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(used),
+                            }),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
