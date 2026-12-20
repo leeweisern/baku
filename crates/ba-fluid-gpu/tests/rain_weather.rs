@@ -204,3 +204,45 @@ fn wiper_collects_detached_water_at_the_lip_without_merging_across_the_chord() {
     assert_eq!(after[1].body[2], 0.1);
     assert_eq!(after.iter().filter(|b| b.body[2] > 0.).count(), 2);
 }
+
+#[test]
+fn oblique_air_spreads_heads_outward_as_they_climb_the_pane() {
+    let cfg = SurfaceDrops {
+        tangent_u: [-1., 0., 0.],
+        tangent_v: [0., -0.6, 0.8],
+        angle_deg: 64.,
+        receding_deg: 64.,
+        advancing_deg: 64.,
+        wind_gain: 0.55,
+        ..patch(SurfaceWeather {
+            resolution: [96, 96],
+            surface_velocity: [0., 24., 0.],
+            ..Default::default()
+        })
+    };
+    let mut solver = SurfaceSolver::new(GpuContext::acquire().unwrap(), &cfg, 42).unwrap();
+    let mut beads = vec![Bead::default(); 128];
+    for (i, u) in [0.18, 0.5, 0.82].into_iter().enumerate() {
+        beads[i].body = [u, 0.20, 10., 0.002];
+    }
+    solver.write(&beads).unwrap();
+    let mut advance = || {
+        for _ in 0..12 {
+            solver.step(1. / 96., [0.; 2], None).unwrap();
+        }
+        solver.read().unwrap()
+    };
+    let early = advance();
+    let late = advance();
+    for state in [&early, &late] {
+        assert!(
+            state[..3]
+                .iter()
+                .all(|b| b.body[1] > 0.20 && b.motion[1] > 0.)
+        );
+        assert!((state[1].body[0] - 0.5).abs() < 1e-5);
+        assert!((state[0].body[0] + state[2].body[0] - 1.).abs() < 1e-4);
+    }
+    let slope = |b: Bead| b.motion[0] / b.motion[1];
+    assert!(slope(early[2]) > 0. && slope(late[2]) > slope(early[2]));
+}

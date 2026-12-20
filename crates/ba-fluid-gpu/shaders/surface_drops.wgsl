@@ -134,15 +134,36 @@ fn pin_force(a: f32, phase: f32) -> f32 {
     return PI * a * p.fluid.y * p.cap.w * (1.0 + 0.18*sin(phase));
 }
 
+// Turn a fraction of the incident flow towards the free sides of the
+// pane. Resolve both distances in the tangent frame, so a rotated chart
+// does not bake a particular vehicle or camera direction into the wind.
+fn slipstream(basis: Basis, uv: vec2<f32>, normal: f32) -> vec2<f32> {
+    let flow = tangent(basis, p.air.xyz);
+    let speed = length(flow);
+    if (normal >= 0.0 || speed < 1e-5) { return flow; }
+    let along = flow / speed;
+    let side = vec2<f32>(-along.y, along.x);
+    let half_u = metric(basis, vec2<f32>(0.5 * p.extent.x, 0.0));
+    let half_v = metric(basis, vec2<f32>(0.0, 0.5 * p.extent.y));
+    let offset = metric(basis, uv - 0.5 * p.extent.xy);
+    let width = abs(dot(side, half_u)) + abs(dot(side, half_v));
+    let reach = abs(dot(along, half_u)) + abs(dot(along, half_v));
+    let crosswind = clamp(dot(side, offset) / max(width, 1e-8), -1.0, 1.0);
+    let downstream = smoothstep(-reach, reach, dot(along, offset));
+    // Bounded even near stagnation; strongest relief at downstream corners.
+    let turn = min(-normal, speed) * (0.08 + 0.38 * downstream);
+    return flow + side * (turn * crosswind);
+}
+
 fn weather_velocity(b: Bead, basis: Basis, mass: f32) -> vec2<f32> {
     let dt = p.forcing.x;
     let r = b.body.w;
     let v = metric(basis, b.motion.xy);
-    let air = tangent(basis, p.air.xyz);
+    let normal = dot(basis.normal, p.air.xyz);
+    let air = slipstream(basis, b.body.xy, normal);
     let slip = air - v;
     // SI Schiller-Naumann drag, rho_air=1.2 kg/m^3, mu_air=18.1 uPa s.
     // Freeze C_D |slip| but solve (air - v_new) implicitly with wall drag.
-    let normal = dot(basis.normal, p.air.xyz);
     let speed = length(vec3<f32>(slip, normal));
     let re = max(1e-6, 2.0 * 1.2 * r * speed / 1.81e-5);
     let cd = max(0.44, 24.0/re * (1.0 + 0.15*pow(re, 0.687)));
@@ -166,7 +187,12 @@ fn weather_velocity(b: Bead, basis: Basis, mass: f32) -> vec2<f32> {
     // trial momentum toward zero arrests the line without reversing it.
     let trial = v + dt * (g + k*air + bend);
     let wall = 16.0 + 85.0 * p.fluid.z * r / mass;
-    let rate = min(0.55, max(0.0, length(trial) - dt*0.24*pin) / (1.0 + dt*(wall + k)));
+    // A receding line can catch again at the peaks of the same pinned
+    // field. Ramp resistance with speed rather than snapping to cruise.
+    let trap_strength = smoothstep(0.65, 1.0, sin(phase));
+    let retention = pin * (0.20 + 0.32 * trap_strength);
+    let drag = wall + k + 28.0 * min(dot(v, v), 0.55 * 0.55);
+    let rate = min(0.55, max(0.0, length(trial) - dt*retention) / (1.0 + dt*drag));
     return trial * (rate / max(1e-12, length(trial)));
 }
 

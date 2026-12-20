@@ -32,8 +32,8 @@ pub(super) fn pane(
 ) -> Result<R, String> {
     let (label, finish) = match weather.substrate {
         Substrate::Glass => {
-            return graph(6, "glass", &cfg.mist, |tree| {
-                Ok((glass(tree, cfg.mist)?, None))
+            return graph(7, "glass", &(cfg.mist, look.ior, cfg.roughness), |tree| {
+                Ok((glass(tree, cfg.mist, look.ior, cfg.roughness)?, None))
             });
         }
         Substrate::Paint => (
@@ -152,7 +152,7 @@ fn roughness(tree: R, wet: R, noise: R, range: [f32; 2], x: f32) -> Result<R, St
     Ok(grain)
 }
 
-fn glass(tree: R, mist: f32) -> Result<R, String> {
+fn glass(tree: R, mist: f32, ior: f32, roughness_floor: f32) -> Result<R, String> {
     let wet = attribute(tree, "rain_wet", -2250., 350.)?;
     let noise = texture(tree, 0.008, None, -2090.)?;
     let rough = roughness(tree, wet, noise, [0.49, 0.30], -1510.)?;
@@ -169,7 +169,17 @@ fn glass(tree: R, mist: f32) -> Result<R, String> {
     rgb(halo, "Color", [1., 0.74, 0.52])?;
     let veil = mix_shader(tree, fog, halo, -660., 240.)?;
     scalar(veil, "Fac", 0.10)?;
-    let clear = node(tree, "ShaderNodeBsdfTransparent", -660., 550.)?;
+    // A newly cleared path still reflects a narrow highlight. As the film
+    // dries, return to the transparent proxy over the actual windshield.
+    let air = node(tree, "ShaderNodeBsdfTransparent", -1220., 790.)?;
+    let film = node(tree, "ShaderNodeBsdfPrincipled", -1220., 590.)?;
+    input(film, "Thin Wall")?.set_bool("default_value", true)?;
+    scalar(film, "IOR", ior)?;
+    scalar(film, "Roughness", roughness_floor.hypot(0.055).min(0.22))?;
+    scalar(film, "Transmission Weight", 1.)?;
+    rgb(film, "Base Color", [1.; 3])?;
+    let clear = mix_shader(tree, air, film, -660., 550.)?;
+    link(tree, wet, 2, input(clear, "Fac")?)?;
     let coverage = mist_coverage(tree, mist, -900., 900.)?;
     let pane = mix_shader(tree, clear, veil, -390., 400.)?;
     link(tree, coverage, 0, input(pane, "Fac")?)?;

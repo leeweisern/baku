@@ -339,7 +339,10 @@ impl DropletMesher {
         let mut vertices = pane_vertices;
         let mut patches = Vec::with_capacity(beads.len() + condensation.len());
         let mut triangles = 2 * nx.saturating_sub(1) * ny.saturating_sub(1);
-        let patch = |first, b| Patch::new(first, b, self.detail, self.capacity >= 2048);
+        // Weather heads shrink as they shed water. Keep their closed rims
+        // at fixed detail through radius thresholds, especially in macros.
+        let dense = self.weather.is_none() && self.capacity >= 2048;
+        let patch = |first, b| Patch::new(first, b, self.detail, dense);
         // Preflight all actual emitting slots before allocating any frame
         // data. This includes detached trails and both sides of every rim.
         for bead in beads {

@@ -71,13 +71,16 @@ fn mesh_cap(body: vec4<f32>, velocity:vec2<f32>, first: u32, sides: u32, rings: 
     let elongation = 1.0 + 0.11*mobile + 0.028*bond*tilt;
     let asymmetry = 0.13*bond*tilt+0.18*mobile;
     let sag = min(0.4*max(0.0,(body.w*body.w-h*h)/(2.0*h*body.w)),0.24*bond+0.16*mobile);
-    let bias = 0.055*sin(dot(body.xy,vec2<f32>(1721.0,1147.0)))*tilt;
+    // Surface tension dominates micro-beads. A full-size lateral shear on
+    // a sub-mm contact disk makes the silhouette swim between exposures.
+    let bias = 0.055*sin(dot(body.xy,vec2<f32>(1721.0,1147.0)))*tilt*max(bond,mobile);
     let shift = sag*h-0.5*asymmetry*body.w;
     let apex = shift*forward + (bias*shift*shift/body.w)*across;
     let twice_r = (body.w * body.w + h * h) / h;
     let max_half_angle = atan2(h, body.w);
     if (lane == 0u) {
-        mesh_vertex(first, base.origin + (CAP_BASE + h) * base.normal + base.u*apex.x + base.v*apex.y, base.normal, 0.0);
+        let pole = chart(body.xy + mesh_uv(base, apex));
+        mesh_vertex(first, pole.origin + (CAP_BASE + h) * pole.normal, pole.normal, 0.0);
         mesh_normals[first].w = h;
         mesh_vertex(first + 1u + (rings + 1u) * sides, base.origin + CAP_BASE * base.normal, -base.normal, 0.0);
     }
