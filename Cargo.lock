@@ -152,6 +152,7 @@ dependencies = [
  "ba-blend",
  "glam",
  "image",
+ "serde",
 ]
 
 [[package]]

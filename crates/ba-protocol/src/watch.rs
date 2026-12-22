@@ -42,6 +42,21 @@ pub enum Query {
         operation: String,
         input: Value,
     },
+    #[serde(rename = "ext.overlay")]
+    ExtOverlay {
+        session: String,
+        id: String,
+        #[serde(default)]
+        selection: Vec<String>,
+    },
+    #[serde(rename = "anim.keys.list")]
+    AnimKeysList { session: String },
+    #[serde(rename = "anim.keys.edit")]
+    AnimKeysEdit {
+        session: String,
+        operation: String,
+        input: Value,
+    },
     #[serde(rename = "scene.set_frame")]
     SetFrame { session: String, frame: i32 },
     #[serde(rename = "scene.playback_pack")]
@@ -70,6 +85,9 @@ impl Query {
             | Self::ExtList { session }
             | Self::ExtPanel { session, .. }
             | Self::ExtInvoke { session, .. }
+            | Self::ExtOverlay { session, .. }
+            | Self::AnimKeysList { session }
+            | Self::AnimKeysEdit { session, .. }
             | Self::PlaybackPack { session, .. }
             | Self::Watch { session, .. }
             | Self::Preview { session, .. } => Some(session),
@@ -77,7 +95,10 @@ impl Query {
     }
 
     pub fn requires_control(&self) -> bool {
-        matches!(self, Self::ExtInvoke { .. } | Self::SetFrame { .. })
+        matches!(
+            self,
+            Self::ExtInvoke { .. } | Self::SetFrame { .. } | Self::AnimKeysEdit { .. }
+        )
     }
 
     pub fn continuous(&self) -> bool {
@@ -106,6 +127,14 @@ impl Query {
                     })
             }
             Self::ExtInvoke { id, operation, .. } => !id.is_empty() && !operation.is_empty(),
+            Self::ExtOverlay { id, selection, .. } => {
+                !id.is_empty()
+                    && selection
+                        .iter()
+                        .all(|n| !n.is_empty() && !n.contains('\0'))
+            }
+            Self::AnimKeysList { .. } => true,
+            Self::AnimKeysEdit { operation, .. } => !operation.is_empty(),
             Self::Watch { interval_ms, .. } => (16..=60_000).contains(interval_ms),
             Self::Preview { samples, .. } => (1..=16).contains(samples),
         }
@@ -201,7 +230,13 @@ fn samples() -> u8 {
 pub fn session_call(cmd: &str) -> bool {
     matches!(
         cmd,
-        "ext.list" | "ext.panel" | "ext.invoke" | "scene.set_frame"
+        "ext.list"
+            | "ext.panel"
+            | "ext.invoke"
+            | "ext.overlay"
+            | "anim.keys.list"
+            | "anim.keys.edit"
+            | "scene.set_frame"
     )
 }
 

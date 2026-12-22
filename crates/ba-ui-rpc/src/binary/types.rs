@@ -20,7 +20,10 @@ variants!(Call {
     7 => ExtList { session: String },
     8 => ExtPanel { session: String, id: String, selection: Vec<String> },
     9 => ExtInvoke { session: String, id: String, operation: String, input: BinVal },
-    10 => Lint { session: String, include_static: bool, top: u32, rig: bool }
+    10 => Lint { session: String, include_static: bool, top: u32, rig: bool },
+    12 => ExtOverlay { session: String, id: String, selection: Vec<String> },
+    13 => AnimKeysList { session: String },
+    14 => AnimKeysEdit { session: String, operation: String, input: BinVal }
 });
 impl Call {
     pub fn session(&self) -> Option<&str> {
@@ -43,7 +46,10 @@ impl Call {
             | Self::ExtList { session }
             | Self::ExtPanel { session, .. }
             | Self::ExtInvoke { session, .. }
-            | Self::Lint { session, .. } => Some(session),
+            | Self::Lint { session, .. }
+            | Self::ExtOverlay { session, .. }
+            | Self::AnimKeysList { session }
+            | Self::AnimKeysEdit { session, .. } => Some(session),
         }
     }
     pub fn requires_control(&self) -> bool {
@@ -51,6 +57,7 @@ impl Call {
             self,
             Self::SetFrame { .. }
                 | Self::ExtInvoke { .. }
+                | Self::AnimKeysEdit { .. }
                 | Self::EditApply { .. }
                 | Self::EditBuild { .. }
         )
@@ -96,6 +103,11 @@ impl Call {
                 !id.is_empty() && selection.iter().all(|s| !s.is_empty() && !s.contains('\0'))
             }
             Self::ExtInvoke { id, operation, .. } => !id.is_empty() && !operation.is_empty(),
+            Self::ExtOverlay { id, selection, .. } => {
+                !id.is_empty() && selection.iter().all(|s| !s.is_empty() && !s.contains('\0'))
+            }
+            Self::AnimKeysList { .. } => true,
+            Self::AnimKeysEdit { operation, .. } => !operation.is_empty(),
             Self::Lint { top, .. } => (0..=1000).contains(top),
             _ => true,
         }
@@ -121,12 +133,79 @@ record!(Session {
     frame: i32,
     readonly: bool
 });
-record!(PanelSpec { title: String, icon: Option<String>, state_op: String, actions: Vec<String> });
+record!(PanelSpec {
+    title: String,
+    icon: Option<String>,
+    state_op: String,
+    overlay_op: Option<String>,
+    drag_op: Option<String>,
+    select_op: Option<String>,
+    actions: Vec<String>
+});
 record!(Extension { id: String, version: String, summary: String, operations: Vec<String>, panel: Option<PanelSpec> });
 record!(Section { id: String, title: String, collapsible: bool, controls: Vec<Control> });
 record!(Choice {
     value: String,
     label: String
+});
+record!(SegmentedChoice {
+    value: String,
+    label: String,
+    shortcut: Option<String>
+});
+record!(ToolbarItem {
+    id: String,
+    label: String,
+    shortcut: Option<String>,
+    icon: Option<String>,
+    active: bool,
+    tone: String,
+    group: u8,
+    op: String,
+    input: BinVal
+});
+record!(Drawer {
+    tab: String,
+    tab_op: String,
+    tabs: Vec<Choice>,
+    groups: Vec<DrawerGroup>
+});
+record!(DrawerGroup {
+    id: String,
+    title: String,
+    action_label: Option<String>,
+    action_op: Option<String>,
+    action_input: BinVal,
+    controls: Vec<Control>
+});
+record!(InspectorCard {
+    title: String,
+    subtitle: Option<String>,
+    badge: Option<String>,
+    badge_tone: Option<String>,
+    sections: Vec<Section>
+});
+record!(OverlayBone { a: [f32;3], b: [f32;3], color: u32, width: f32 });
+record!(OverlayHandle {
+    id: String,
+    label: String,
+    pos: [f32;3],
+    rot: [f32;4],
+    color: u32,
+    radius: f32,
+    pinned: bool,
+    selected: bool,
+    gizmo: u8
+});
+record!(AnimKey { frame: i32, author: u8, ease_in: u8, ease_out: u8 });
+record!(AnimTrack {
+    actor: String,
+    clip: String,
+    length: i32,
+    fps: f32,
+    looping: bool,
+    keys: Vec<AnimKey>,
+    sparkline: Vec<f32>
 });
 record!(Finding { severity: u8, code: u32, message: u32, triangle: i32, objects: Vec<u32> });
 variants!(Control {
@@ -135,7 +214,12 @@ variants!(Control {
     2 => Select { id: String, label: String, op: String, param: String, value: String, options: Vec<Choice> },
     3 => Color { id: String, label: String, op: String, param: String, value: [f32;3] },
     4 => Button { id: String, label: String, op: String, input: BinVal },
-    5 => Readonly { id: String, label: String, value: BinVal }
+    5 => Readonly { id: String, label: String, value: BinVal },
+    6 => Segmented { id: String, label: String, op: String, param: String, value: String, input: BinVal, options: Vec<SegmentedChoice> },
+    7 => Number { id: String, label: String, op: String, param: String, value: f32, min: f32, max: f32, step: f32, unit: Option<String> },
+    8 => Vec2 { id: String, label: String, op: String, param_x: String, param_y: String, axis_x: String, axis_y: String, value: [f32;2], min: f32, max: f32, step: f32 },
+    9 => Badge { id: String, label: String, text: String, tone: String },
+    10 => ClipRow { id: String, label: String, selected: bool, looping: bool, tag: Option<String>, select_op: String, input: BinVal, rename_op: Option<String>, duplicate_op: Option<String>, delete_op: Option<String> }
 });
 impl Wire for Control {
     fn read(d: &mut Decoder<'_>) -> Result<Self> {
@@ -164,9 +248,22 @@ variants!(Response {
     0x85 => SetFrame { frame: i32, revision: u64 },
     0x86 => PlaybackPack { pack: Pack },
     0x87 => ExtList { extensions: Vec<Extension> },
-    0x88 => ExtPanel { sections: Vec<Section> },
+    0x88 => ExtPanel {
+        sections: Vec<Section>,
+        toolbar: Vec<ToolbarItem>,
+        drawer: Option<Drawer>,
+        inspector: Option<InspectorCard>
+    },
     0x89 => ExtInvoke { ok: bool, revision: u64, output: BinVal },
-    0x8a => Lint { errors: u32, warnings: u32, strings: Vec<String>, findings: Vec<Finding> }
+    0x8a => Lint { errors: u32, warnings: u32, strings: Vec<String>, findings: Vec<Finding> },
+    0x8c => ExtOverlay {
+        show_joints: bool,
+        studio_floor: bool,
+        bones: Vec<OverlayBone>,
+        handles: Vec<OverlayHandle>
+    },
+    0x8d => AnimKeysList { active_clip: String, tracks: Vec<AnimTrack> },
+    0x8e => AnimKeysEdit { ok: bool, revision: u64, output: BinVal }
 });
 
 #[derive(Debug, PartialEq, Clone)]

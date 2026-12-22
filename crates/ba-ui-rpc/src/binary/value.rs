@@ -38,6 +38,48 @@ fn floats<const N: usize>(v: &V) -> Result<[f32; N]> {
     }
     Ok(out)
 }
+fn color(v: &V) -> Result<u32> {
+    if let Some(n) = v.as_u64() {
+        check(n <= 0xffffff)?;
+        return Ok(n as u32);
+    }
+    if let Some(s) = v.as_str() {
+        let hex = s.strip_prefix('#').ok_or_else(invalid)?;
+        check(hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        return u32::from_str_radix(hex, 16).map_err(|_| invalid());
+    }
+    Err(invalid())
+}
+fn input(v: &V) -> Result<BinVal> {
+    if v.is_null() {
+        return Ok(BinVal::Map(Default::default()));
+    }
+    match BinVal::convert(v, 1)? {
+        m @ BinVal::Map(_) => Ok(m),
+        _ => Err(invalid()),
+    }
+}
+fn choice(v: &V) -> Result<Choice> {
+    Ok(Choice {
+        value: string(&v["value"])?,
+        label: string(&v["label"])?,
+    })
+}
+fn section(x: &V) -> Result<Section> {
+    Ok(Section {
+        id: string(&x["id"])?,
+        title: string(&x["title"])?,
+        collapsible: x["collapsible"] == true,
+        controls: list(&x["controls"], control)?,
+    })
+}
+fn opt_string(v: &V) -> Result<Option<String>> {
+    match v {
+        V::Null => Ok(None),
+        V::String(s) => Ok(Some(s.clone())),
+        _ => Err(invalid()),
+    }
+}
 pub fn hash(v: &V) -> Result<[u8; 32]> {
     let bytes = text(v)?.as_bytes();
     check(bytes.len() == 64)?;
@@ -282,12 +324,7 @@ fn control(x: &V) -> Result<Control> {
             op: op()?,
             param: param()?,
             value: string(value)?,
-            options: list(&x["options"], |o| {
-                Ok(Choice {
-                    value: string(&o["value"])?,
-                    label: string(&o["label"])?,
-                })
-            })?,
+            options: list(&x["options"], choice)?,
         },
         "color" => Control::Color {
             id,
@@ -300,12 +337,69 @@ fn control(x: &V) -> Result<Control> {
             id,
             label,
             op: op()?,
-            input: BinVal::convert(&x["input"], 1)?,
+            input: input(&x["input"])?,
         },
         "readonly" => Control::Readonly {
             id,
             label,
             value: BinVal::convert(value, 1)?,
+        },
+        "segmented" => Control::Segmented {
+            id,
+            label,
+            op: op()?,
+            param: param()?,
+            value: string(value)?,
+            input: input(&x["input"])?,
+            options: list(&x["options"], |o| {
+                Ok(SegmentedChoice {
+                    value: string(&o["value"])?,
+                    label: string(&o["label"])?,
+                    shortcut: o["shortcut"].as_str().map(str::to_owned),
+                })
+            })?,
+        },
+        "number" => Control::Number {
+            id,
+            label,
+            op: op()?,
+            param: param()?,
+            value: float(value)?,
+            min: float(&x["min"])?,
+            max: float(&x["max"])?,
+            step: float(&x["step"])?,
+            unit: x["unit"].as_str().map(str::to_owned),
+        },
+        "vec2" => Control::Vec2 {
+            id,
+            label,
+            op: op()?,
+            param_x: string(&x["param_x"])?,
+            param_y: string(&x["param_y"])?,
+            axis_x: x["axis_x"].as_str().unwrap_or("X").into(),
+            axis_y: x["axis_y"].as_str().unwrap_or("Z").into(),
+            value: floats(value)?,
+            min: float(&x["min"])?,
+            max: float(&x["max"])?,
+            step: float(&x["step"])?,
+        },
+        "badge" => Control::Badge {
+            id,
+            label,
+            text: string(&x["text"])?,
+            tone: string(&x["tone"])?,
+        },
+        "clip_row" => Control::ClipRow {
+            id,
+            label,
+            selected: x["selected"].as_bool().ok_or_else(invalid)?,
+            looping: x["looping"].as_bool().ok_or_else(invalid)?,
+            tag: x["tag"].as_str().map(str::to_owned),
+            select_op: string(&x["select_op"])?,
+            input: input(&x["input"])?,
+            rename_op: x["rename_op"].as_str().map(str::to_owned),
+            duplicate_op: x["duplicate_op"].as_str().map(str::to_owned),
+            delete_op: x["delete_op"].as_str().map(str::to_owned),
         },
         _ => return Err(invalid()),
     })
@@ -316,6 +410,9 @@ fn extension(x: &V) -> Result<Extension> {
             title: string(&p["title"])?,
             icon: p["icon"].as_str().map(str::to_owned),
             state_op: string(&p["state_op"])?,
+            overlay_op: p["overlay_op"].as_str().map(str::to_owned),
+            drag_op: p["drag_op"].as_str().map(str::to_owned),
+            select_op: p["select_op"].as_str().map(str::to_owned),
             actions: list(&p["actions"], string)?,
         })
     } else {
@@ -403,15 +500,177 @@ pub fn from_header(h: &V) -> Result<Response> {
         });
     }
     if h["schema"] == "baku.panel/1" {
-        return Ok(Response::ExtPanel {
-            sections: list(&h["sections"], |x| {
-                Ok(Section {
+        let opt = |key: &str| -> Result<Option<&V>> {
+            match h.get(key) {
+                None | Some(V::Null) => Ok(None),
+                Some(v) => Ok(Some(v)),
+            }
+        };
+        let sections = match opt("sections")? {
+            Some(v) => list(v, section)?,
+            None => Vec::new(),
+        };
+        let toolbar = match opt("toolbar")? {
+            Some(v) => list(v, |x| {
+                Ok(ToolbarItem {
                     id: string(&x["id"])?,
-                    title: string(&x["title"])?,
-                    collapsible: x["collapsible"] == true,
-                    controls: list(&x["controls"], control)?,
+                    label: string(&x["label"])?,
+                    shortcut: opt_string(&x["shortcut"])?,
+                    icon: opt_string(&x["icon"])?,
+                    active: x["active"].as_bool().ok_or_else(invalid)?,
+                    tone: string(&x["tone"])?,
+                    group: uint(&x["group"])?.try_into().map_err(|_| invalid())?,
+                    op: string(&x["op"])?,
+                    input: input(&x["input"])?,
                 })
             })?,
+            None => Vec::new(),
+        };
+        let drawer = match opt("drawer")? {
+            Some(d) => Some(Drawer {
+                tab: string(&d["tab"])?,
+                tab_op: string(&d["tab_op"])?,
+                tabs: list(&d["tabs"], choice)?,
+                groups: list(&d["groups"], |g| {
+                    Ok(DrawerGroup {
+                        id: string(&g["id"])?,
+                        title: string(&g["title"])?,
+                        action_label: opt_string(&g["action_label"])?,
+                        action_op: opt_string(&g["action_op"])?,
+                        action_input: input(&g["action_input"])?,
+                        controls: list(&g["controls"], control)?,
+                    })
+                })?,
+            }),
+            None => None,
+        };
+        let inspector = match opt("inspector")? {
+            Some(i) => Some(InspectorCard {
+                title: string(&i["title"])?,
+                subtitle: opt_string(&i["subtitle"])?,
+                badge: opt_string(&i["badge"])?,
+                badge_tone: opt_string(&i["badge_tone"])?,
+                sections: match i.get("sections") {
+                    None | Some(V::Null) => Vec::new(),
+                    Some(v) => list(v, section)?,
+                },
+            }),
+            None => None,
+        };
+        return Ok(Response::ExtPanel {
+            sections,
+            toolbar,
+            drawer,
+            inspector,
+        });
+    }
+    if h["schema"] == "baku.overlay/1" {
+        let bones = match h.get("bones") {
+            None | Some(V::Null) => Vec::new(),
+            Some(v) => list(v, |b| {
+                Ok(OverlayBone {
+                    a: floats(&b["a"])?,
+                    b: floats(&b["b"])?,
+                    color: match b.get("color") {
+                        None | Some(V::Null) => 0x94a3b8,
+                        Some(c) => color(c)?,
+                    },
+                    width: match b.get("width") {
+                        None | Some(V::Null) => 1.5,
+                        Some(w) => float(w)?,
+                    },
+                })
+            })?,
+        };
+        let handles = match h.get("handles") {
+            None | Some(V::Null) => Vec::new(),
+            Some(v) => list(v, |x| {
+                Ok(OverlayHandle {
+                    id: string(&x["id"])?,
+                    label: string(&x["label"])?,
+                    pos: floats(&x["pos"])?,
+                    rot: floats(&x["rot"])?,
+                    color: color(&x["color"])?,
+                    radius: float(&x["radius"])?,
+                    pinned: x["pinned"].as_bool().ok_or_else(invalid)?,
+                    selected: x["selected"].as_bool().ok_or_else(invalid)?,
+                    gizmo: match text(&x["gizmo"])? {
+                        "none" => 0,
+                        "translate" => 1,
+                        "rotate" => 2,
+                        _ => return Err(invalid()),
+                    },
+                })
+            })?,
+        };
+        return Ok(Response::ExtOverlay {
+            show_joints: h["show_joints"].as_bool().unwrap_or(true),
+            studio_floor: h["studio_floor"].as_bool().unwrap_or(false),
+            bones,
+            handles,
+        });
+    }
+    if h["schema"] == "baku.anim-timeline/1" {
+        let tracks = list(&h["tracks"], |x| {
+            let key = |k: &V| -> Result<AnimKey> {
+                let author = match &k["author"] {
+                    V::Number(_) => uint(&k["author"])?.try_into().map_err(|_| invalid())?,
+                    V::String(s) => match s.as_str() {
+                        "animator" => 0,
+                        "agent" => 1,
+                        _ => return Err(invalid()),
+                    },
+                    _ => return Err(invalid()),
+                };
+                let ease = |e: &V| -> Result<u8> {
+                    match e {
+                        V::Number(_) => uint(e)?.try_into().map_err(|_| invalid()),
+                        V::String(s) => match s.as_str() {
+                            "auto" => Ok(0),
+                            "linear" => Ok(1),
+                            "step" => Ok(2),
+                            "ease" => Ok(3),
+                            _ => Err(invalid()),
+                        },
+                        _ => Err(invalid()),
+                    }
+                };
+                Ok(AnimKey {
+                    frame: int(&k["frame"])?,
+                    author,
+                    ease_in: ease(&k["ease_in"])?,
+                    ease_out: ease(&k["ease_out"])?,
+                })
+            };
+            Ok(AnimTrack {
+                actor: string(&x["actor"])?,
+                clip: string(&x["clip"])?,
+                length: int(&x["length"])?,
+                fps: float(&x["fps"])?,
+                looping: x["loop"]
+                    .as_bool()
+                    .or_else(|| x["looping"].as_bool())
+                    .ok_or_else(invalid)?,
+                keys: match x.get("keys") {
+                    None | Some(V::Null) => Vec::new(),
+                    Some(v) => list(v, key)?,
+                },
+                sparkline: match x.get("sparkline") {
+                    None | Some(V::Null) => Vec::new(),
+                    Some(v) => list(v, float)?,
+                },
+            })
+        })?;
+        return Ok(Response::AnimKeysList {
+            active_clip: string(&h["active_clip"])?,
+            tracks,
+        });
+    }
+    if h["anim_edit"] == true {
+        return Ok(Response::AnimKeysEdit {
+            ok: true,
+            revision: h["scene_revision"].as_u64().ok_or_else(invalid)?,
+            output: BinVal::convert(&h["result"], 1)?,
         });
     }
     if h.get("findings").is_some() {

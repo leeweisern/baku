@@ -695,6 +695,25 @@ fn binary_session(
                 operation,
                 input: input.into_input(),
             },
+            Call::ExtOverlay {
+                session,
+                id,
+                selection,
+            } => Query::ExtOverlay {
+                session,
+                id,
+                selection,
+            },
+            Call::AnimKeysList { session } => Query::AnimKeysList { session },
+            Call::AnimKeysEdit {
+                session,
+                operation,
+                input,
+            } => Query::AnimKeysEdit {
+                session,
+                operation,
+                input: input.into_input(),
+            },
             other => {
                 return crate::observe::binary_read(
                     &mut out,

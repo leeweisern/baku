@@ -68,6 +68,13 @@ const COMMANDS: &[&str] = &[
     "mesh.evaluate",
     "config.get",
     "config.set",
+    "anim.fullbody_ik",
+    "anim.keys.list",
+    "anim.keys.set",
+    "anim.keys.delete",
+    "anim.track.add",
+    "anim.clip.set_length",
+    "anim.clip.set_loop",
 ];
 
 #[test]

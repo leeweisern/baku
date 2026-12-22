@@ -25,6 +25,9 @@
 //! 08 ExtPanel          s extension:str selection:[str]
 //! 09 ExtInvoke         s extension:str operation:str input:V
 //! 0a SceneLint         s include_static:bool top:u32 rig:bool
+//! 0c ExtOverlay        s extension:str selection:[str]
+//! 0d AnimKeysList      s
+//! 0e AnimKeysEdit      s operation:str input:V
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
 //! 30 FarmWatch empty; replies b0, 80 on error. A Blood client on a
@@ -122,14 +125,32 @@
 //! u8 (pad to 4), camera optics f32x2 and bone palettes f32x16. In skin
 //! order, joint u16x4, weight f32x4, position f32x3, normal f32x3 sections.
 //! 87 [(id:str version:str summary:str operations:[str] panel:PanelSpec?)]
-//! PanelSpec = title:str icon:str? state_op:str actions:[str] (baku.panel/1).
-//! 88 [(id:str title:str collapsible:bool controls:[Control])]. Control =
-//! kind:u8 id:str label:str, op:str for 0..4, param:str for 0..3, then:
-//! 0 slider value,min,max,step:f32 unit:str?; 1 toggle bool; 2 select str
-//! [(value:str label:str)]; 3 color f32x3; 4 button input:V; 5 readonly V.
+//! PanelSpec = title:str icon:str? state_op:str overlay_op:str? drag_op:str?
+//! select_op:str? actions:[str] (baku.panel/1).
+//! 88 sections:[Section] toolbar:[ToolbarItem] drawer:Drawer? inspector:Card?.
+//! Section = id:str title:str collapsible:bool controls:[Control]. Control =
+//! kind:u8 id:str label:str, then fields in contract order: 0 slider
+//! op,param,value,min,max,step:f32,unit:str?; 1 toggle op,param,bool;
+//! 2 select op,param,value,str[(value,label)]; 3 color op,param,f32x3;
+//! 4 button op,input:V; 5 readonly value:V; 6 segmented op,param,value,input:V,
+//! [(value,label,shortcut:str?)]; 7 number op,param,value,min,max,step,unit?;
+//! 8 vec2 op,param_x,param_y,axis_x,axis_y,value:f32x2,min,max,step;
+//! 9 badge label,text,tone; 10 clip_row selected:bool looping:bool tag:str?
+//! select_op:str input:V rename_op:str? duplicate_op:str? delete_op:str?.
+//! ToolbarItem = id:str label:str shortcut:str? icon:str? active:bool tone:str
+//! group:u8 op:str input:V. Drawer = tab:str tab_op:str tabs:[Choice]
+//! groups:[(id:str title:str action_label:str? action_op:str? action_input:V
+//! controls:[Control])]. InspectorCard = title:str subtitle:str? badge:str?
+//! badge_tone:str? sections:[Section].
 //! 89 ok:bool revision:u64 output:V. 8a errors:u32 warnings:u32 strings:[str]
 //! [(severity:u8 (0 error,1 warning,2 info) code:sid message:sid
 //! triangle:i32 (-1 none) objects:[sid])].
+//! 8c show_joints:bool studio_floor:bool bones:[(a:f32x3 b:f32x3 color:u32
+//! width:f32)] handles:[(id:str label:str pos:f32x3 rot:f32x4 color:u32
+//! radius:f32 pinned:bool selected:bool gizmo:u8 0 none 1 translate 2 rotate)].
+//! 8d active_clip:str tracks:[(actor:str clip:str length:i32 fps:f32
+//! looping:bool keys:[(frame:i32 author:u8 ease_in:u8 ease_out:u8)]
+//! sparkline:[f32])]. 8e ok:bool revision:u64 output:V.
 //! ```
 use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
 use std::io::{self, Read, Result, Write};

@@ -61,6 +61,15 @@ export async function move(ctx) {
  if(ctx.input.x===4) return 'y'.repeat(40000);
  return cube.location.x;
 }"#.to_vec()),
+        ("overlay.js".into(),br#"import bpy from 'bpy';
+export async function overlay(ctx) {
+ if (ctx.phase === 'plan') return {kind:'overlay',effects:['read']};
+ const cube=bpy.data.objects['Cube'];
+ const x=cube.location.x;
+ return {schema:'baku.overlay/1',show_joints:true,studio_floor:true,
+  bones:[{a:[x,0,0],b:[x,0,1],color:'#94a3b8',width:1.5}],
+  handles:[{id:'l_wrist',label:'Left wrist',pos:[x,0,1],rot:[0,0,0,1],color:'#3b82f6',radius:7,pinned:false,selected:true,gizmo:'translate'}]};
+}"#.to_vec()),
         ("brief.js".into(),br#"export function adapt(input){return {x: input.brief === 'test' ? 5 : 'invalid'};}"#.to_vec()),
         ("state.json".into(),br#"{"type":"object","properties":{"selection":{"type":"array","items":{"type":"string"}}}}"#.to_vec()),
         ("move.json".into(),br#"{"type":"object","required":["x"],"properties":{"x":{"type":"number"}},"additionalProperties":false}"#.to_vec()),
@@ -70,10 +79,11 @@ export async function move(ctx) {
     files.insert("extension.json".into(),serde_json::to_vec(&json!({
         "schema":"baku.extension/1","id":ID,"version":"1.0.0","summary":"Transform fixture.",
         "runtime":{"abi":"baku.ps-esm/1","blender":"5.3"},
-        "panel":{"schema":"baku.panel/1","title":"Transform","state_op":"scene.state","actions":["scene.move"]},
+        "panel":{"schema":"baku.panel/1","title":"Transform","state_op":"scene.state","overlay_op":"scene.overlay","drag_op":"scene.move","select_op":"scene.move","actions":["scene.move"]},
         "quickstart":{"scene.move":{"adapter":"brief.js#adapt"}},
         "operations":{
             "scene.state":{"entry":"state.js#state","schema":"state.json","effects":["read"],"usage":"Read position.","example":{"selection":["Cube"]}},
+            "scene.overlay":{"entry":"overlay.js#overlay","schema":"state.json","effects":["read"],"usage":"Read overlay.","example":{"selection":["Cube"]}},
             "scene.move":{"entry":"move.js#move","schema":"move.json","effects":["scene"],"usage":"Move object.","example":{"x":1}}
         }
     }))?);
@@ -401,6 +411,49 @@ async fn extension_session_round_trip() -> Result<()> {
         })?["frame"],
         9
     );
+    let overlay = Query::ExtOverlay {
+        session: SESSION.into(),
+        id: ID.into(),
+        selection: vec!["Cube".into()],
+    };
+    let overlay_resp = local(&overlay)?;
+    assert_eq!(overlay_resp["schema"], "baku.overlay/1", "{overlay_resp}");
+    assert_eq!(overlay_resp["handles"][0]["id"], "l_wrist");
+    assert_eq!(overlay_resp["bones"][0]["color"], "#94a3b8");
+    assert_eq!(remote(&inspect, &addr, &overlay).await?, overlay_resp);
+
+    let keys_list = Query::AnimKeysList {
+        session: SESSION.into(),
+    };
+    let initial_keys = local(&keys_list)?;
+    assert_eq!(initial_keys["schema"], "baku.anim-timeline/1");
+    let track_add = Query::AnimKeysEdit {
+        session: SESSION.into(),
+        operation: "anim.track.add".into(),
+        input: json!({"actor":"Shinobi","clip":"walk","length":48,"fps":24.0,"loop":true}),
+    };
+    let added = local(&track_add)?;
+    assert_eq!(added["anim_edit"], true, "{added}");
+    assert_eq!(added["result"]["track"]["actor"], "Shinobi");
+    let key_set = Query::AnimKeysEdit {
+        session: SESSION.into(),
+        operation: "anim.keys.set".into(),
+        input: json!({"actor":"Shinobi","clip":"walk","frame":7,"author":"animator","ease_in":"linear"}),
+    };
+    let keyed = local(&key_set)?;
+    assert_eq!(keyed["result"]["key"]["frame"], 7);
+    let locked = local(&Query::AnimKeysEdit {
+        session: SESSION.into(),
+        operation: "anim.keys.set".into(),
+        input: json!({"actor":"Shinobi","clip":"walk","frame":7,"author":"agent"}),
+    })?;
+    assert_eq!(locked["error"]["code"], "INVALID_STATE", "{locked}");
+    let keys_after = local(&keys_list)?;
+    assert_eq!(keys_after["tracks"][0]["actor"], "Shinobi");
+    assert_eq!(keys_after["tracks"][0]["loop"], true);
+    assert_eq!(keys_after["tracks"][0]["keys"][0]["frame"], 7);
+    assert_eq!(keys_after["tracks"][0]["keys"][0]["ease_in"], "linear");
+
     let name = || SESSION.to_string();
     let list = Call::List {};
     assert!(
@@ -427,6 +480,36 @@ async fn extension_session_round_trip() -> Result<()> {
     assert!(
         matches!(paired(&inspect,&addr,&inventory).await?.response,Response::ExtList{extensions} if extensions[0].panel.as_ref().unwrap().title=="Transform")
     );
+    let overlay_call = Call::ExtOverlay {
+        session: name(),
+        id: ID.into(),
+        selection: vec!["Cube".into()],
+    };
+    let overlay_direct = binary_local(&rt, &overlay_call)?;
+    assert!(matches!(
+        overlay_direct.response,
+        Response::ExtOverlay { .. }
+    ));
+    assert_eq!(paired(&inspect, &addr, &overlay_call).await?, overlay_direct);
+    let keys_call = Call::AnimKeysList { session: name() };
+    assert!(matches!(
+        binary_local(&rt, &keys_call)?.response,
+        Response::AnimKeysList { .. }
+    ));
+    let edit_call = Call::AnimKeysEdit {
+        session: name(),
+        operation: "anim.clip.set_loop".into(),
+        input: binary::BinVal::Map(BTreeMap::from([
+            ("loop".into(), binary::BinVal::Bool(false)),
+        ])),
+    };
+    assert!(
+        matches!(paired(&inspect, &addr, &edit_call).await?.response, Response::Error { code, .. } if code == "PERMISSION_DENIED")
+    );
+    assert!(matches!(
+        paired(&control, &addr, &edit_call).await?.response,
+        Response::AnimKeysEdit { ok: true, .. }
+    ));
     let panel = Call::ExtPanel {
         session: name(),
         id: ID.into(),

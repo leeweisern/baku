@@ -84,6 +84,9 @@ fn single(
             Query::ExtList { .. }
                 | Query::ExtPanel { .. }
                 | Query::ExtInvoke { .. }
+                | Query::ExtOverlay { .. }
+                | Query::AnimKeysList { .. }
+                | Query::AnimKeysEdit { .. }
                 | Query::SetFrame { .. }
         )
     {

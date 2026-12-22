@@ -120,6 +120,235 @@ fn length_and_index_checks() {
 }
 
 #[test]
+fn extension_overlay_and_anim_timeline_frames() {
+    use ba_ui_rpc::binary::*;
+    use std::collections::BTreeMap;
+
+    let id = 0x1020304;
+    let overlay = Call::ExtOverlay {
+        session: "s".into(),
+        id: "studio.anim".into(),
+        selection: vec!["l_wrist".into()],
+    };
+    let bytes = overlay.request(id, None, None).unwrap();
+    assert_eq!(bytes[4], 0x0c);
+    let req = Request::read(&mut &bytes[4..], 100).unwrap();
+    assert_eq!(req.call, overlay);
+    let response = Response::ExtOverlay {
+        show_joints: true,
+        studio_floor: true,
+        bones: vec![OverlayBone {
+            a: [0.0, 0.0, 0.9],
+            b: [0.0, 0.0, 1.15],
+            color: 9741240,
+            width: 1.5,
+        }],
+        handles: vec![OverlayHandle {
+            id: "l_wrist".into(),
+            label: "Left wrist".into(),
+            pos: [0.24, -0.18, 1.28],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            color: 0x3b82f6,
+            radius: 7.0,
+            pinned: false,
+            selected: true,
+            gizmo: 1,
+        }],
+    };
+    let wire = response.prefix(id, 0).unwrap();
+    assert_eq!(wire[0], 0x8c);
+    assert!(overlay.accepts(0x8c));
+    assert_eq!(decode(&wire).unwrap().response, response);
+
+    let keys = Call::AnimKeysList { session: "s".into() };
+    let bytes = keys.request(id, None, None).unwrap();
+    assert_eq!(bytes[4], 0x0d);
+    let response = Response::AnimKeysList {
+        active_clip: "walk".into(),
+        tracks: vec![AnimTrack {
+            actor: "Shinobi".into(),
+            clip: "walk".into(),
+            length: 24,
+            fps: 24.0,
+            looping: true,
+            keys: vec![AnimKey {
+                frame: 1,
+                author: 1,
+                ease_in: 0,
+                ease_out: 3,
+            }],
+            sparkline: vec![0.0, 0.5, 1.0],
+        }],
+    };
+    let wire = response.prefix(id, 0).unwrap();
+    assert_eq!(wire[0], 0x8d);
+    assert!(keys.accepts(0x8d));
+    assert_eq!(decode(&wire).unwrap().response, response);
+
+    let edit = Call::AnimKeysEdit {
+        session: "s".into(),
+        operation: "anim.keys.set".into(),
+        input: BinVal::Map(BTreeMap::from([(
+            "frame".into(),
+            BinVal::I64(3),
+        )])),
+    };
+    let bytes = edit.request(id, None, None).unwrap();
+    assert_eq!(bytes[4], 0x0e);
+    let response = Response::AnimKeysEdit {
+        ok: true,
+        revision: 9,
+        output: BinVal::Map(BTreeMap::from([(
+            "ok".into(),
+            BinVal::Bool(true),
+        )])),
+    };
+    let wire = response.prefix(id, 0).unwrap();
+    assert_eq!(wire[0], 0x8e);
+    assert!(edit.accepts(0x8e));
+    assert_eq!(decode(&wire).unwrap().response, response);
+
+    let panel = Response::ExtPanel {
+        sections: vec![Section {
+            id: "main".into(),
+            title: "Main".into(),
+            collapsible: true,
+            controls: vec![Control::Segmented {
+                id: "mode".into(),
+                label: "Mode".into(),
+                op: "set_mode".into(),
+                param: "mode".into(),
+                value: "pull".into(),
+                input: BinVal::Map(BTreeMap::new()),
+                options: vec![SegmentedChoice {
+                    value: "pull".into(),
+                    label: "Pull".into(),
+                    shortcut: Some("W".into()),
+                }],
+            }],
+        }],
+        toolbar: vec![ToolbarItem {
+            id: "pull".into(),
+            label: "Pull".into(),
+            shortcut: Some("W".into()),
+            icon: None,
+            active: true,
+            tone: "primary".into(),
+            group: 1,
+            op: "set_mode".into(),
+            input: BinVal::Map(BTreeMap::new()),
+        }],
+        drawer: Some(Drawer {
+            tab: "clips".into(),
+            tab_op: "set_drawer_tab".into(),
+            tabs: vec![Choice {
+                value: "clips".into(),
+                label: "Clips".into(),
+            }],
+            groups: vec![DrawerGroup {
+                id: "grp".into(),
+                title: "Hero".into(),
+                action_label: Some("+ New".into()),
+                action_op: Some("clip_new".into()),
+                action_input: BinVal::Map(BTreeMap::new()),
+                controls: vec![Control::ClipRow {
+                    id: "row".into(),
+                    label: "Walk".into(),
+                    selected: true,
+                    looping: true,
+                    tag: Some("loop".into()),
+                    select_op: "select".into(),
+                    input: BinVal::Map(BTreeMap::new()),
+                    rename_op: None,
+                    duplicate_op: None,
+                    delete_op: Some("delete".into()),
+                }],
+            }],
+        }),
+        inspector: Some(InspectorCard {
+            title: "Shinobi".into(),
+            subtitle: Some("Hero".into()),
+            badge: None,
+            badge_tone: None,
+            sections: vec![],
+        }),
+    };
+    let wire = panel.prefix(id, 0).unwrap();
+    assert_eq!(wire[0], 0x88);
+    assert_eq!(decode(&wire).unwrap().response, panel);
+}
+
+#[test]
+fn json_to_binary_extension_frames() {
+    let panel = from_header(&serde_json::json!({
+        "schema": "baku.panel/1",
+        "sections": [],
+        "toolbar": [{
+            "id": "pull", "label": "Pull", "shortcut": "W", "icon": null,
+            "active": true, "tone": "primary", "group": 1, "op": "set_mode",
+            "input": {"mode": "pull"}
+        }],
+        "drawer": null,
+        "inspector": null
+    }))
+    .unwrap();
+    assert!(matches!(panel, Response::ExtPanel { .. }));
+    let overlay = from_header(&serde_json::json!({
+        "schema": "baku.overlay/1",
+        "bones": [{"a": [0,0,0], "b": [0,0,1], "color": "#94a3b8", "width": 1.5}],
+        "handles": [{
+            "id": "l_wrist", "label": "Left wrist", "pos": [0,0,1],
+            "rot": [0,0,0,1], "color": "#3b82f6", "radius": 7.0,
+            "pinned": false, "selected": true, "gizmo": "translate"
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        overlay,
+        Response::ExtOverlay {
+            show_joints: true,
+            studio_floor: false,
+            ref bones,
+            ref handles,
+        } if bones[0].color == 0x94a3b8 && handles[0].color == 0x3b82f6 && handles[0].gizmo == 1
+    ));
+    let keys = from_header(&serde_json::json!({
+        "schema": "baku.anim-timeline/1",
+        "active_clip": "walk",
+        "tracks": [{
+            "actor": "Shinobi", "clip": "walk", "length": 24, "fps": 24.0,
+            "loop": true,
+            "keys": [{"frame": 1, "author": "agent", "ease_in": "auto", "ease_out": "ease"}],
+            "sparkline": [0.0, 1.0]
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        keys,
+        Response::AnimKeysList { ref active_clip, ref tracks }
+        if active_clip == "walk" && tracks[0].looping && tracks[0].keys[0].author == 1
+            && tracks[0].keys[0].ease_out == 3
+    ));
+    let edit = from_header(&serde_json::json!({
+        "anim_edit": true,
+        "result": {"ok": true},
+        "scene_revision": 12
+    }))
+    .unwrap();
+    assert_eq!(
+        edit,
+        Response::AnimKeysEdit {
+            ok: true,
+            revision: 12,
+            output: BinVal::Map(std::collections::BTreeMap::from([(
+                "ok".into(),
+                BinVal::Bool(true)
+            )])),
+        }
+    );
+}
+
+#[test]
 fn edit_chooser_and_conditional_golden_frames() {
     let id = 0x01020304;
     let chooser = Call::EditListProjects {}

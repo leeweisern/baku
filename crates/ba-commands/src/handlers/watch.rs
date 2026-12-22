@@ -13,7 +13,10 @@ use std::sync::Arc;
 pub fn scene_write(method: &str) -> Option<ba_spec::schema::SceneWrite> {
     use ba_spec::schema::SceneWrite;
     ba_protocol::watch::method(method).then_some(
-        if matches!(method, "ext.invoke" | "scene.set_frame") {
+        if matches!(
+            method,
+            "ext.invoke" | "scene.set_frame" | "anim.keys.edit"
+        ) {
             SceneWrite::Always
         } else {
             SceneWrite::Never

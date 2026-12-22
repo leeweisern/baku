@@ -3,6 +3,29 @@ use super::*;
 use crate::observe::Reply;
 use ba_protocol::watch::Query;
 
+const ANIM_EDIT_OPS: [&str; 5] = [
+    "anim.keys.set",
+    "anim.keys.delete",
+    "anim.track.add",
+    "anim.clip.set_length",
+    "anim.clip.set_loop",
+];
+
+#[derive(Clone, Copy)]
+enum ReplyKind<'a> {
+    Panel(&'a ba_ext::PanelSpec),
+    Overlay,
+    Raw,
+    Invoke,
+    AnimEdit,
+}
+
+impl ReplyKind<'_> {
+    fn read(&self) -> bool {
+        matches!(self, Self::Panel(_) | Self::Overlay | Self::Raw)
+    }
+}
+
 pub(super) fn serve(
     out: &mut Reply<'_>,
     shared: &Shared,
@@ -42,19 +65,53 @@ pub(super) fn serve_query(
         .then(|| InFlight::new(shared))
         .transpose()
         .map_err(io::Error::other)?;
-    if let Query::SetFrame { frame, .. } = q {
-        return dispatch(
-            out,
-            shared,
-            tx,
-            Request::new("scene.set_frame", json!({"frame":frame})),
-            Work::SetFrame(frame),
-            None,
-        );
+    match q {
+        Query::SetFrame { frame, .. } => {
+            return dispatch(
+                out,
+                shared,
+                tx,
+                Request::new("scene.set_frame", json!({"frame":frame})),
+                Work::SetFrame(frame),
+                ReplyKind::Raw,
+            );
+        }
+        Query::AnimKeysList { .. } => {
+            let req = Request::new("anim.keys.list", json!({}));
+            let admitted = admit(&req).map_err(io::Error::other)?;
+            return dispatch(out, shared, tx, req, Work::Panel(admitted), ReplyKind::Raw);
+        }
+        Query::AnimKeysEdit {
+            operation, input, ..
+        } => {
+            if !ANIM_EDIT_OPS.contains(&operation.as_str()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown anim.keys.edit operation",
+                ));
+            }
+            let req = Request::new(&operation, input);
+            let admitted = admit(&req).map_err(io::Error::other)?;
+            return dispatch(
+                out,
+                shared,
+                tx,
+                req,
+                Work::Invoke(admitted),
+                ReplyKind::AnimEdit,
+            );
+        }
+        _ => {}
     }
     let registry =
         ba_ext::Registry::new(project.clone(), &Value::Null).map_err(io::Error::other)?;
-    let (id, operation, mut input, read) = match q {
+    #[derive(Clone, Copy, PartialEq)]
+    enum ExtKind {
+        Panel,
+        Overlay,
+        Invoke,
+    }
+    let (id, operation, mut input, ext_kind) = match q {
         Query::ExtList { .. } => {
             let mut items = vec![];
             for m in registry.manifests().map_err(io::Error::other)? {
@@ -75,23 +132,43 @@ pub(super) fn serve_query(
                 id,
                 spec.state_op,
                 json!({"selection":selection.unwrap_or_default()}),
-                true,
+                ExtKind::Panel,
             )
+        }
+        Query::ExtOverlay { id, selection, .. } => {
+            let spec = registry
+                .panel(&id)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("no enabled panel"))?;
+            let op = spec
+                .overlay_op
+                .clone()
+                .ok_or_else(|| io::Error::other("panel declares no overlay_op"))?;
+            (id, op, json!({"selection":selection}), ExtKind::Overlay)
         }
         Query::ExtInvoke {
             id,
             operation,
             input,
             ..
-        } => (id, operation, input, false),
+        } => (id, operation, input, ExtKind::Invoke),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
+    let read = ext_kind != ExtKind::Invoke;
     let selector = registry
         .selector(&id, Some(&operation))
         .map_err(io::Error::other)?;
     let op = registry.resolve(&selector).map_err(io::Error::other)?;
-    let panel = op.package.manifest.panel.as_ref();
-    if op.id != id || op.op != operation || read && panel.is_none_or(|p| p.state_op != operation) {
+    let panel = op.package.manifest.panel.clone();
+    let panel_ok = match (ext_kind, &panel) {
+        (ExtKind::Panel, Some(p)) => op.op == operation && operation == p.state_op,
+        (ExtKind::Overlay, Some(p)) => {
+            op.op == operation && p.overlay_op.as_deref() == Some(operation.as_str())
+        }
+        (ExtKind::Invoke, _) => true,
+        _ => false,
+    };
+    if op.id != id || op.op != operation || !panel_ok {
         return Err(io::Error::other("INDEX_CHANGED"));
     }
     // A global state operation can explicitly reject extra properties.
@@ -123,7 +200,15 @@ pub(super) fn serve_query(
     } else {
         Work::Invoke(admitted)
     };
-    dispatch(out, shared, tx, script, work, panel.filter(|_| read))
+    let kind = match ext_kind {
+        ExtKind::Invoke => ReplyKind::Invoke,
+        ExtKind::Panel => match panel.as_ref() {
+            Some(p) => ReplyKind::Panel(p),
+            None => ReplyKind::Raw,
+        },
+        ExtKind::Overlay => ReplyKind::Overlay,
+    };
+    dispatch(out, shared, tx, script, work, kind)
 }
 
 fn dispatch(
@@ -132,7 +217,7 @@ fn dispatch(
     tx: &Sender<ActorMsg>,
     req: Request,
     work: Work,
-    panel: Option<&ba_ext::PanelSpec>,
+    kind: ReplyKind<'_>,
 ) -> io::Result<()> {
     let frame = matches!(work, Work::SetFrame(_));
     let (reply, rx) = mpsc::channel();
@@ -142,7 +227,7 @@ fn dispatch(
         if shared.stopping() || shared.parking() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if panel.is_none() {
+        if !kind.read() {
             shared.claim(&req.cmd);
         }
         tx.send(ActorMsg::Dispatch {
@@ -170,17 +255,47 @@ fn dispatch(
                     }
                     return out.message(&receipt);
                 }
-                let result = receipt["result"].take();
-                if let Some(spec) = panel {
-                    ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
-                    return out.message(&result);
+                let (result, revision) = match kind {
+                    ReplyKind::Raw => (receipt, Value::Null),
+                    ReplyKind::AnimEdit => {
+                        let mut result = receipt;
+                        let revision = result
+                            .as_object_mut()
+                            .and_then(|o| o.remove("scene_revision"))
+                            .unwrap_or(Value::Null);
+                        (result, revision)
+                    }
+                    ReplyKind::Panel(_) | ReplyKind::Overlay | ReplyKind::Invoke => {
+                        let result = receipt["result"].take();
+                        (result, receipt["scene_revision"].clone())
+                    }
+                };
+                match kind {
+                    ReplyKind::Panel(spec) => {
+                        ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
+                        return out.message(&result);
+                    }
+                    ReplyKind::Overlay => {
+                        ba_ext::validate_overlay(&result).map_err(io::Error::other)?;
+                        return out.message(&result);
+                    }
+                    ReplyKind::Raw => return out.message(&result),
+                    ReplyKind::AnimEdit => {
+                        return out.message(&json!({
+                            "anim_edit": true,
+                            "result": result,
+                            "scene_revision": revision,
+                        }));
+                    }
+                    ReplyKind::Invoke => {
+                        if out.binary.is_some() {
+                            return out.message(
+                                &json!({"result":result,"scene_revision":revision}),
+                            );
+                        }
+                        return out.message(&json!({"result":result}));
+                    }
                 }
-                if out.binary.is_some() {
-                    return out.message(
-                        &json!({"result":result,"scene_revision":receipt["scene_revision"]}),
-                    );
-                }
-                return out.message(&json!({"result":result}));
             }
             Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
             Err(RecvTimeoutError::Timeout) => {

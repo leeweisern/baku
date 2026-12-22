@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod asset;
 pub mod bake;
 pub mod bulk;
@@ -24,6 +25,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
     let prefix = name.split('.').next()?;
     let candidates: Vec<CommandSpec> = match prefix {
         "session" => session::specs(),
+        "anim" => anim::specs(),
         "snapshot" => snapshot::specs(),
         // Avoid building unrelated camera and scene schemas for
         // diagnostics, but apply the common job envelope below.
@@ -68,6 +70,7 @@ pub fn script_functions() -> Vec<CommandSpec> {
 pub fn all_specs() -> Vec<CommandSpec> {
     let mut out = Vec::new();
     out.extend(session::specs());
+    out.extend(anim::specs());
     out.extend(snapshot::specs());
     out.extend(scene::specs());
     out.extend(config::specs());

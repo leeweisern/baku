@@ -1172,3 +1172,57 @@ fn repeated_entry_has_fresh_globals_parameters_and_operator_defaults() {
         }
     });
 }
+
+#[test]
+fn anim_studio_commands_are_reachable_from_psychoscript() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s
+            .script(
+                r#"
+                const ik = await ba.anim.fullbody_ik({joints: []});
+                const alias = await ba.anim.solve_fullbody_ik({joints: []});
+                const before = await ba.anim.keys.list();
+                await ba.anim.track.add({actor: "Shinobi", clip: "idle", length: 24, fps: 24, loop: true});
+                await ba.anim.keys.set({actor: "Shinobi", clip: "idle", frame: 5, author: "animator", ease_in: "linear"});
+                const listed = await ba.anim.keys.list();
+                let locked = "";
+                try {
+                    await ba.anim.keys.set({actor: "Shinobi", clip: "idle", frame: 5, author: "agent"});
+                } catch (e) {
+                    locked = e.code;
+                }
+                const del = await ba.anim.keys.delete({actor: "Shinobi", clip: "idle", frame: 5, author: "animator"});
+                await ba.anim.clip.set_length({clip: "idle", length: 48});
+                const looping = await ba.anim.clip.set_loop({clip: "idle", loop: false});
+                return {
+                    ik: ik.joints.length,
+                    alias: alias.joints.length,
+                    before: before.tracks.length,
+                    tracks: listed.tracks.length,
+                    loop: listed.tracks[0].loop,
+                    keys: listed.tracks[0].keys.length,
+                    spark: listed.tracks[0].sparkline.length,
+                    locked,
+                    removed: del.removed,
+                    length: looping.loop,
+                    frame_end: C.scene.frame_end
+                };
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!({
+            "ik": 0,
+            "alias": 0,
+            "before": 0,
+            "tracks": 1,
+            "loop": true,
+            "keys": 1,
+            "spark": 24,
+            "locked": "INVALID_STATE",
+            "removed": true,
+            "length": false,
+            "frame_end": 48
+        }), "{out}");
+    });
+}

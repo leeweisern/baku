@@ -12,3 +12,4 @@ anyhow.workspace = true
 ba-blend = { path = "../ba-blend" }
 glam = "0.30"
 image.workspace = true
+serde.workspace = true

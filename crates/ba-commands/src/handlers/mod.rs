@@ -2,6 +2,7 @@
 //! control, GPU admission, the idle clock, and the adapters that give `native_assets_ops`,
 //! `native_physics_bake_ops` and `native_script_ops` the session's files and commands.
 
+pub mod anim_studio;
 #[cfg(feature = "script")]
 pub(crate) mod asset_operators;
 pub mod assets;
@@ -29,6 +30,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
         reg.register(name, handler);
     }
     assets::register(reg);
+    anim_studio::register(reg);
     physics::register(reg);
     script::register(reg);
     jobs::register(reg);
