@@ -17,7 +17,7 @@
 //! after a namespace denial. Persistent workers always require bubblewrap.
 
 mod container;
-pub use container::{Isolation, prove_container};
+pub use container::{Isolation, prove_container, proxy_cycles_worker};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;

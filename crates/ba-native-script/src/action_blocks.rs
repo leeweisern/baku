@@ -248,6 +248,7 @@ pub(crate) fn write(raw: Vec<u8>, curves: &Value) -> Result<Vec<u8>> {
             Some("LIGHT") => "LA",
             Some("CAMERA") => "CA",
             Some("SHADER") => "NT",
+            Some("WORLD") => "WT",
             _ => return Err(crate::fallback("unsupported action owner")),
         };
         groups
@@ -265,14 +266,31 @@ pub(crate) fn write(raw: Vec<u8>, curves: &Value) -> Result<Vec<u8>> {
     let mut owners = BTreeMap::new();
     let mut actions = Vec::new();
     for ((code, name), curves) in groups {
-        let owner = if code == "NT" {
-            file.ids("MA")
-                .find(|m| m.id_name() == name)
-                .and_then(|m| m.follow("nodetree"))
+        let (owner, slot_code, action_label) = if code == "NT" {
+            (
+                file.ids("MA")
+                    .find(|m| m.id_name() == name)
+                    .and_then(|m| m.follow("nodetree")),
+                "NT",
+                name.to_owned(),
+            )
+        } else if code == "WT" {
+            (
+                file.ids("WO")
+                    .find(|w| w.id_name() == name)
+                    .or_else(|| file.ids("WO").next())
+                    .and_then(|w| w.follow("nodetree")),
+                "NT",
+                format!("World_{name}"),
+            )
         } else {
-            file.ids(code).find(|v| v.id_name() == name)
-        }
-        .with_context(|| format!("no animation owner {code}{name}"))?;
+            (
+                file.ids(code).find(|v| v.id_name() == name),
+                code,
+                name.to_owned(),
+            )
+        };
+        let owner = owner.with_context(|| format!("no animation owner {code}{name}"))?;
         let f = owner.field("adt").context("missing animation pointer")?;
         ensure!(
             f.bytes().len() == 8 && owner.ptr("adt") == 0,
@@ -282,14 +300,14 @@ pub(crate) fn write(raw: Vec<u8>, curves: &Value) -> Result<Vec<u8>> {
         let mut adt = blocks.record("AnimData")?;
         adt.set("action", action)?;
         adt.set("slot_handle", 1)?;
-        adt.text("slot_name", &format!("{code}{name}"))?;
+        adt.text("slot_name", &format!("{slot_code}{action_label}"))?;
         adt.float("act_influence", 1.)?;
         let addr = blocks.push(adt)?;
         owners.insert(
             owner.old(),
             (f.offset(), addr, std::mem::take(&mut blocks.data)),
         );
-        actions.extend(blocks.action(action, code, name, &curves)?);
+        actions.extend(blocks.action(action, slot_code, &action_label, &curves)?);
     }
     let mut out = h.encode()?;
     for b in file.blocks() {

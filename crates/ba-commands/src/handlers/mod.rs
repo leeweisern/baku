@@ -9,6 +9,8 @@ pub mod assets;
 pub mod config;
 pub mod gpu;
 pub mod jobs;
+pub mod macros;
+pub mod mocap;
 pub mod physics;
 pub mod playback;
 pub mod render;
@@ -34,5 +36,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     physics::register(reg);
     script::register(reg);
     jobs::register(reg);
+    macros::register(reg);
+    mocap::register(reg);
     render::register(reg);
 }

@@ -363,6 +363,7 @@ impl HandlerRegistry {
                     val["render_input_error"] = Value::String(err.message);
                 }
                 ctx.state.command_count += 1;
+                handlers::macros::record_session_command(&ctx.state.session_id, cmd, &clean_params);
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
                 }
@@ -451,6 +452,13 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("texture.extract", "image"),
     ("texture.extract", "out"),
     ("mesh.compare", "heatmap_out"),
+    ("mocap.apply_bmot", "path"),
+    ("mocap.export_bmot", "path"),
+    ("mocap.import_bvh", "bvh_path"),
+    ("mocap.import_bvh", "out_path"),
+    ("mocap.import_smpl", "smpl_path"),
+    ("mocap.import_smpl", "out_path"),
+    ("mocap.info", "path"),
     ("spatial.visual_diff", "before"),
     ("spatial.visual_diff", "after"),
     ("spatial.visual_diff", "out"),

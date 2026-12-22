@@ -364,6 +364,9 @@ fn exec(globals: &Globals, args: &[String]) -> Result<Value> {
         }),
     )?;
     let script_ms = t_script.elapsed().as_secs_f64() * 1000.0;
+    if globals.has_explicit_session() && !code.trim().is_empty() {
+        crate::macro_cmd::record_native_journal(globals, "script.run", &json!({ "code": &code, "params": &opts.params }));
+    }
     if !needs_gpu_render {
         gpu_admission = None;
     } else if gpu_admission.is_none() && !slot_already_held {

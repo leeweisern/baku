@@ -369,11 +369,17 @@ fn get(args: Vec<HostValue>) -> Host {
             && let RnaRef::Record(handle) = &reference
             && run.engine.value(*handle)?.ty() == "SoftbodyModifierData"
         {
-            let owner_ob = run.engine.items(Kind::Object).into_iter().find(|ob| ob.old() == handle.owner());
-            return Ok(match owner_ob.and_then(|ob| run.engine.ptr(ob, "soft_body").ok().flatten()) {
-                Some(sb) => wrap(run, RnaRef::Record(sb)),
-                None => HostValue::Null,
-            });
+            let owner_ob = run
+                .engine
+                .items(Kind::Object)
+                .into_iter()
+                .find(|ob| ob.old() == handle.owner());
+            return Ok(
+                match owner_ob.and_then(|ob| run.engine.ptr(ob, "soft_body").ok().flatten()) {
+                    Some(sb) => wrap(run, RnaRef::Record(sb)),
+                    None => HostValue::Null,
+                },
+            );
         }
         // AnimData.action_slot -> the slot bound on `action` (or `action.slots[0]`).
         if key == "action_slot"
@@ -386,25 +392,22 @@ fn get(args: Vec<HostValue>) -> Host {
             } else {
                 0
             };
-            let found = run
-                .engine
-                .ptr(*handle, "action")?
-                .and_then(|act| {
-                    let slots = run.engine.collection_items(act, "slots").ok()?;
-                    if slot_handle_num != 0 {
-                        slots
-                            .iter()
-                            .copied()
-                            .find(|&s| {
-                                run.engine
-                                    .value(s)
-                                    .is_ok_and(|v| v.int("handle") == slot_handle_num)
-                            })
-                            .or_else(|| slots.first().copied())
-                    } else {
-                        slots.first().copied()
-                    }
-                });
+            let found = run.engine.ptr(*handle, "action")?.and_then(|act| {
+                let slots = run.engine.collection_items(act, "slots").ok()?;
+                if slot_handle_num != 0 {
+                    slots
+                        .iter()
+                        .copied()
+                        .find(|&s| {
+                            run.engine
+                                .value(s)
+                                .is_ok_and(|v| v.int("handle") == slot_handle_num)
+                        })
+                        .or_else(|| slots.first().copied())
+                } else {
+                    slots.first().copied()
+                }
+            });
             return Ok(match found {
                 Some(slot) => wrap(run, RnaRef::Record(slot)),
                 None => HostValue::Null,
@@ -516,7 +519,8 @@ fn hold(run: &mut Run<'_>, handle: Handle, key: &str, index: i32) {
                 && let Some(arr) = val.as_array()
                 && let Some(elem) = arr.get(index as usize).and_then(Value::as_f64)
             {
-                run.held_values.insert((handle, key.to_owned(), index), elem);
+                run.held_values
+                    .insert((handle, key.to_owned(), index), elem);
             } else if let Some(s) = val.as_f64() {
                 run.held_values.insert((handle, key.to_owned(), index), s);
             }
@@ -664,7 +668,10 @@ fn has(args: Vec<HostValue>) -> Host {
             && (key
                 .strip_prefix("cycles.")
                 .is_some_and(|name| CYCLES_SETTINGS.contains(&name))
-                || matches!(key.as_str(), "cycles_curves.shape" | "cycles_curves.subdivisions"))
+                || matches!(
+                    key.as_str(),
+                    "cycles_curves.shape" | "cycles_curves.subdivisions"
+                ))
         {
             return Ok(HostValue::Bool(true));
         }
@@ -877,7 +884,8 @@ fn create(args: Vec<HostValue>) -> Host {
                         )));
                     }
                 };
-                run.engine.create_node_group(&text(&args, 1)?, tree_idname)?
+                run.engine
+                    .create_node_group(&text(&args, 1)?, tree_idname)?
             }
             RnaRef::Ids(Kind::Material) => {
                 let name = text(&args, 1)?;
@@ -952,12 +960,9 @@ fn create(args: Vec<HostValue>) -> Host {
                                             ShimError::value("color expects 3 or 4 numbers")
                                         })?;
                                     for (i, item) in arr.iter().enumerate() {
-                                        let f = item
-                                            .as_f64()
-                                            .filter(|n| n.is_finite())
-                                            .ok_or_else(|| {
-                                                ShimError::value("color expects finite numbers")
-                                            })? as f32;
+                                        let f = item.as_f64().filter(|n| n.is_finite()).ok_or_else(
+                                            || ShimError::value("color expects finite numbers"),
+                                        )? as f32;
                                         color[i] = f;
                                     }
                                     if arr.len() == 3 {
@@ -1054,8 +1059,13 @@ fn create(args: Vec<HostValue>) -> Host {
                 "edit_bones" => {
                     let name = text(&args, 1)?;
                     run.engine.transaction(|engine| {
-                        let bone =
-                            engine.create_bone(*owner, &name, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], None)?;
+                        let bone = engine.create_bone(
+                            *owner,
+                            &name,
+                            [0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0],
+                            None,
+                        )?;
                         engine.sync_armature_poses(*owner)?;
                         Ok(bone)
                     })?
@@ -1089,10 +1099,17 @@ fn create(args: Vec<HostValue>) -> Host {
                                     _ => None,
                                 })
                                 .unwrap_or_else(|| "F_01".to_owned()),
-                            _ => return Err(ShimError::value("timeline_markers.new(name, {frame}): name expects a string")),
+                            _ => {
+                                return Err(ShimError::value(
+                                    "timeline_markers.new(name, {frame}): name expects a string",
+                                ));
+                            }
                         };
                         let mut frame = 1i32;
-                        match args.get(2).or_else(|| args.get(1).filter(|v| matches!(v, HostValue::Object(_)))) {
+                        match args
+                            .get(2)
+                            .or_else(|| args.get(1).filter(|v| matches!(v, HostValue::Object(_))))
+                        {
                             None | Some(HostValue::Undefined | HostValue::Null) => {}
                             Some(HostValue::Number(f)) if f.is_finite() && f.fract() == 0.0 => {
                                 frame = *f as i32;
@@ -1101,30 +1118,54 @@ fn create(args: Vec<HostValue>) -> Host {
                                 for (k, v) in o {
                                     match k.to_string_lossy().as_ref() {
                                         "frame" => match v {
-                                            HostValue::Number(f) if f.is_finite() && f.fract() == 0.0 => frame = *f as i32,
+                                            HostValue::Number(f)
+                                                if f.is_finite() && f.fract() == 0.0 =>
+                                            {
+                                                frame = *f as i32
+                                            }
                                             HostValue::Undefined => {}
-                                            _ => return Err(ShimError::value("frame expects an integer")),
+                                            _ => {
+                                                return Err(ShimError::value(
+                                                    "frame expects an integer",
+                                                ));
+                                            }
                                         },
                                         "name" => {}
-                                        unk => return Err(ShimError::invalid(format!("timeline_markers.new: unknown option '{unk}'"))),
+                                        unk => {
+                                            return Err(ShimError::invalid(format!(
+                                                "timeline_markers.new: unknown option '{unk}'"
+                                            )));
+                                        }
                                     }
                                 }
                             }
-                            _ => return Err(ShimError::value("timeline_markers.new: second argument must be frame or {frame}")),
+                            _ => {
+                                return Err(ShimError::value(
+                                    "timeline_markers.new: second argument must be frame or {frame}",
+                                ));
+                            }
                         }
                         run.engine.timeline_marker_new(*owner, &name, frame)?
                     } else if other == "vertex_groups" {
                         let name = match args.get(1) {
-                            None | Some(HostValue::Undefined | HostValue::Null) => "Group".to_owned(),
+                            None | Some(HostValue::Undefined | HostValue::Null) => {
+                                "Group".to_owned()
+                            }
                             Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
                             Some(HostValue::Object(o)) => {
                                 let mut n = "Group".to_owned();
                                 for (k, v) in o {
                                     if k.to_string_lossy() == "name" {
                                         match v {
-                                            HostValue::String(s) => n = s.to_string_lossy().into_owned(),
+                                            HostValue::String(s) => {
+                                                n = s.to_string_lossy().into_owned()
+                                            }
                                             HostValue::Undefined => {}
-                                            _ => return Err(ShimError::value("vertex_groups.new: name expects a string")),
+                                            _ => {
+                                                return Err(ShimError::value(
+                                                    "vertex_groups.new: name expects a string",
+                                                ));
+                                            }
                                         }
                                     } else {
                                         return Err(ShimError::invalid(format!(
@@ -1135,7 +1176,11 @@ fn create(args: Vec<HostValue>) -> Host {
                                 }
                                 n
                             }
-                            _ => return Err(ShimError::value("vertex_groups.new: expected name or {name}")),
+                            _ => {
+                                return Err(ShimError::value(
+                                    "vertex_groups.new: expected name or {name}",
+                                ));
+                            }
                         };
                         run.engine.vertex_group_new(*owner, &name)?
                     } else {
@@ -1180,7 +1225,9 @@ fn remove(args: Vec<HostValue>) -> Host {
                     engine.sync_armature_poses(*owner)
                 })?,
                 "objects" | "children" => reference.unlink(run.engine, item)?,
-                "timeline_markers" | "markers" => run.engine.timeline_marker_remove(*owner, item)?,
+                "timeline_markers" | "markers" => {
+                    run.engine.timeline_marker_remove(*owner, item)?
+                }
                 "vertex_groups" => {
                     let gname = run.engine.value(item)?.string("name").to_owned();
                     run.engine
@@ -1413,14 +1460,8 @@ fn keyframe_insert(args: Vec<HostValue>) -> Host {
                 Some((ty, nm)) => format!("{ty} '{nm}'"),
                 None => "ID".to_owned(),
             };
-            run.clobber_events.push((
-                id_label,
-                path,
-                index,
-                target_frame,
-                set_v,
-                k_v,
-            ));
+            run.clobber_events
+                .push((id_label, path, index, target_frame, set_v, k_v));
         }
         Ok(HostValue::Bool(true))
     })
@@ -2599,7 +2640,15 @@ fn populate_default_node_sockets(
             );
         }
         "ShaderNodeTexCoord" => {
-            for out in ["Generated", "Normal", "UV", "Object", "Camera", "Window", "Reflection"] {
+            for out in [
+                "Generated",
+                "Normal",
+                "UV",
+                "Object",
+                "Camera",
+                "Window",
+                "Reflection",
+            ] {
                 engine.create_output_socket(node, "NodeSocketVector", out, out)?;
             }
         }
@@ -2638,9 +2687,15 @@ fn populate_default_node_sockets(
         "ShaderNodeBump" => {
             let st = engine.create_input_socket(node, "NodeSocketFloat", "Strength", "Strength")?;
             engine.set_socket_float(st, 1.0)?;
-            let dist = engine.create_input_socket(node, "NodeSocketFloat", "Distance", "Distance")?;
+            let dist =
+                engine.create_input_socket(node, "NodeSocketFloat", "Distance", "Distance")?;
             engine.set_socket_float(dist, 1.0)?;
-            let flt = engine.create_input_socket(node, "NodeSocketFloat", "Filter Width", "Filter Width")?;
+            let flt = engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Filter Width",
+                "Filter Width",
+            )?;
             engine.set_socket_float(flt, 0.1)?;
             engine.create_input_socket(node, "NodeSocketFloat", "Height", "Height")?;
             engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
@@ -2648,39 +2703,95 @@ fn populate_default_node_sockets(
         }
         "ShaderNodeDisplacement" => {
             engine.create_input_socket(node, "NodeSocketFloat", "Height", "Height")?;
-            let mid = engine.create_input_socket(node, "NodeSocketFloat", "Midlevel", "Midlevel")?;
+            let mid =
+                engine.create_input_socket(node, "NodeSocketFloat", "Midlevel", "Midlevel")?;
             engine.set_socket_float(mid, 0.5)?;
             let sc = engine.create_input_socket(node, "NodeSocketFloat", "Scale", "Scale")?;
             engine.set_socket_float(sc, 1.0)?;
             engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
-            engine.create_output_socket(node, "NodeSocketVector", "Displacement", "Displacement")?;
+            engine.create_output_socket(
+                node,
+                "NodeSocketVector",
+                "Displacement",
+                "Displacement",
+            )?;
         }
         "ShaderNodeVectorDisplacement" => {
             engine.create_input_socket(node, "NodeSocketColor", "Vector", "Vector")?;
             engine.create_input_socket(node, "NodeSocketFloat", "Midlevel", "Midlevel")?;
             let sc = engine.create_input_socket(node, "NodeSocketFloat", "Scale", "Scale")?;
             engine.set_socket_float(sc, 1.0)?;
-            engine.create_output_socket(node, "NodeSocketVector", "Displacement", "Displacement")?;
+            engine.create_output_socket(
+                node,
+                "NodeSocketVector",
+                "Displacement",
+                "Displacement",
+            )?;
         }
         "ShaderNodeVolumePrincipled" => {
             let col = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.set_socket_color(col, [0.5, 0.5, 0.5, 1.0])?;
-            engine.create_input_socket(node, "NodeSocketString", "Color Attribute", "Color Attribute")?;
+            engine.create_input_socket(
+                node,
+                "NodeSocketString",
+                "Color Attribute",
+                "Color Attribute",
+            )?;
             let den = engine.create_input_socket(node, "NodeSocketFloat", "Density", "Density")?;
             engine.set_socket_float(den, 1.0)?;
-            let da = engine.create_input_socket(node, "NodeSocketString", "Density Attribute", "Density Attribute")?;
+            let da = engine.create_input_socket(
+                node,
+                "NodeSocketString",
+                "Density Attribute",
+                "Density Attribute",
+            )?;
             engine.set_socket_string(da, "density")?;
             engine.create_input_socket(node, "NodeSocketFloat", "Anisotropy", "Anisotropy")?;
-            engine.create_input_socket(node, "NodeSocketColor", "Absorption Color", "Absorption Color")?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Emission Strength", "Emission Strength")?;
-            let ec = engine.create_input_socket(node, "NodeSocketColor", "Emission Color", "Emission Color")?;
+            engine.create_input_socket(
+                node,
+                "NodeSocketColor",
+                "Absorption Color",
+                "Absorption Color",
+            )?;
+            engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Emission Strength",
+                "Emission Strength",
+            )?;
+            let ec = engine.create_input_socket(
+                node,
+                "NodeSocketColor",
+                "Emission Color",
+                "Emission Color",
+            )?;
             engine.set_socket_color(ec, [1.0, 1.0, 1.0, 1.0])?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Blackbody Intensity", "Blackbody Intensity")?;
-            let bt = engine.create_input_socket(node, "NodeSocketColor", "Blackbody Tint", "Blackbody Tint")?;
+            engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Blackbody Intensity",
+                "Blackbody Intensity",
+            )?;
+            let bt = engine.create_input_socket(
+                node,
+                "NodeSocketColor",
+                "Blackbody Tint",
+                "Blackbody Tint",
+            )?;
             engine.set_socket_color(bt, [1.0, 1.0, 1.0, 1.0])?;
-            let temp = engine.create_input_socket(node, "NodeSocketFloat", "Temperature", "Temperature")?;
+            let temp = engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Temperature",
+                "Temperature",
+            )?;
             engine.set_socket_float(temp, 1000.0)?;
-            let ta = engine.create_input_socket(node, "NodeSocketString", "Temperature Attribute", "Temperature Attribute")?;
+            let ta = engine.create_input_socket(
+                node,
+                "NodeSocketString",
+                "Temperature Attribute",
+                "Temperature Attribute",
+            )?;
             engine.set_socket_string(ta, "temperature")?;
             engine.create_output_socket(node, "NodeSocketShader", "Volume", "Volume")?;
         }
@@ -2699,18 +2810,34 @@ fn populate_default_node_sockets(
                 engine.create_input_socket(node, "NodeSocketColor", "Base Color", "Base Color")?;
             engine.set_socket_color(bc, [0.8, 0.8, 0.8, 1.0])?;
             engine.create_input_socket(node, "NodeSocketFloat", "Metallic", "Metallic")?;
-            let r = engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
+            let r =
+                engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
             engine.set_socket_float(r, 0.5)?;
             let ior = engine.create_input_socket(node, "NodeSocketFloat", "IOR", "IOR")?;
             engine.set_socket_float(ior, 1.5)?;
             let a = engine.create_input_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
             engine.set_socket_float(a, 1.0)?;
             engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Transmission Weight", "Transmission Weight")?;
+            engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Transmission Weight",
+                "Transmission Weight",
+            )?;
             engine.create_input_socket(node, "NodeSocketFloat", "Coat Weight", "Coat Weight")?;
-            let ec = engine.create_input_socket(node, "NodeSocketColor", "Emission Color", "Emission Color")?;
+            let ec = engine.create_input_socket(
+                node,
+                "NodeSocketColor",
+                "Emission Color",
+                "Emission Color",
+            )?;
             engine.set_socket_color(ec, [1.0, 1.0, 1.0, 1.0])?;
-            engine.create_input_socket(node, "NodeSocketFloat", "Emission Strength", "Emission Strength")?;
+            engine.create_input_socket(
+                node,
+                "NodeSocketFloat",
+                "Emission Strength",
+                "Emission Strength",
+            )?;
             engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
         }
         "ShaderNodeBsdfDiffuse" => {
@@ -2723,7 +2850,8 @@ fn populate_default_node_sockets(
         "ShaderNodeBsdfGlossy" => {
             let c = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.set_socket_color(c, [0.8, 0.8, 0.8, 1.0])?;
-            let r = engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
+            let r =
+                engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
             engine.set_socket_float(r, 0.5)?;
             engine.create_input_socket(node, "NodeSocketVector", "Normal", "Normal")?;
             engine.create_output_socket(node, "NodeSocketShader", "BSDF", "BSDF")?;
@@ -2773,7 +2901,8 @@ fn populate_default_node_sockets(
             engine.create_output_socket(node, "NodeSocketFloat", "Value", "Value")?;
         }
         "ShaderNodeMix" => {
-            let f = engine.create_input_socket(node, "NodeSocketFloat", "Factor_Float", "Factor")?;
+            let f =
+                engine.create_input_socket(node, "NodeSocketFloat", "Factor_Float", "Factor")?;
             engine.set_socket_float(f, 0.5)?;
             engine.create_input_socket(node, "NodeSocketFloat", "A_Float", "A")?;
             engine.create_input_socket(node, "NodeSocketFloat", "B_Float", "B")?;
@@ -2789,7 +2918,11 @@ fn populate_default_node_sockets(
             engine.set_socket_color(c1, [0.5, 0.5, 0.5, 1.0])?;
             let c2 = engine.create_input_socket(node, "NodeSocketColor", "Color2", "Color2")?;
             engine.set_socket_color(c2, [0.5, 0.5, 0.5, 1.0])?;
-            let out_name = if idname == "CompositorNodeMixRGB" { "Image" } else { "Color" };
+            let out_name = if idname == "CompositorNodeMixRGB" {
+                "Image"
+            } else {
+                "Color"
+            };
             engine.create_output_socket(node, "NodeSocketColor", out_name, out_name)?;
         }
         "ShaderNodeRGB" | "CompositorNodeRGB" => {
@@ -2809,9 +2942,11 @@ fn populate_default_node_sockets(
             engine.set_socket_float(sc, 5.0)?;
             let dt = engine.create_input_socket(node, "NodeSocketFloat", "Detail", "Detail")?;
             engine.set_socket_float(dt, 2.0)?;
-            let rg = engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
+            let rg =
+                engine.create_input_socket(node, "NodeSocketFloat", "Roughness", "Roughness")?;
             engine.set_socket_float(rg, 0.5)?;
-            let lc = engine.create_input_socket(node, "NodeSocketFloat", "Lacunarity", "Lacunarity")?;
+            let lc =
+                engine.create_input_socket(node, "NodeSocketFloat", "Lacunarity", "Lacunarity")?;
             engine.set_socket_float(lc, 2.0)?;
             engine.create_input_socket(node, "NodeSocketFloat", "Distortion", "Distortion")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Fac", "Fac")?;
@@ -2832,7 +2967,8 @@ fn populate_default_node_sockets(
             engine.create_input_socket(node, "NodeSocketVector", "Vector", "Vector")?;
             let sc = engine.create_input_socket(node, "NodeSocketFloat", "Scale", "Scale")?;
             engine.set_socket_float(sc, 5.0)?;
-            let rd = engine.create_input_socket(node, "NodeSocketFloat", "Randomness", "Randomness")?;
+            let rd =
+                engine.create_input_socket(node, "NodeSocketFloat", "Randomness", "Randomness")?;
             engine.set_socket_float(rd, 1.0)?;
             engine.create_output_socket(node, "NodeSocketFloat", "Distance", "Distance")?;
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
@@ -2890,7 +3026,12 @@ fn populate_default_node_sockets(
             engine.create_output_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Alpha", "Alpha")?;
             engine.create_output_socket(node, "NodeSocketFloat", "Object Index", "Object Index")?;
-            engine.create_output_socket(node, "NodeSocketFloat", "Material Index", "Material Index")?;
+            engine.create_output_socket(
+                node,
+                "NodeSocketFloat",
+                "Material Index",
+                "Material Index",
+            )?;
             engine.create_output_socket(node, "NodeSocketFloat", "Random", "Random")?;
         }
         "ShaderNodeFresnel" => {
@@ -2909,7 +3050,8 @@ fn populate_default_node_sockets(
         "ShaderNodeHueSaturation" => {
             let h = engine.create_input_socket(node, "NodeSocketFloat", "Hue", "Hue")?;
             engine.set_socket_float(h, 0.5)?;
-            let s = engine.create_input_socket(node, "NodeSocketFloat", "Saturation", "Saturation")?;
+            let s =
+                engine.create_input_socket(node, "NodeSocketFloat", "Saturation", "Saturation")?;
             engine.set_socket_float(s, 1.0)?;
             let v = engine.create_input_socket(node, "NodeSocketFloat", "Value", "Value")?;
             engine.set_socket_float(v, 1.0)?;
@@ -2940,14 +3082,19 @@ fn populate_default_node_sockets(
             engine.create_input_socket(node, "NodeSocketShader", "Surface", "Surface")?;
             engine.create_input_socket(node, "NodeSocketShader", "Volume", "Volume")?;
             if idname == "ShaderNodeOutputMaterial" {
-                engine.create_input_socket(node, "NodeSocketVector", "Displacement", "Displacement")?;
+                engine.create_input_socket(
+                    node,
+                    "NodeSocketVector",
+                    "Displacement",
+                    "Displacement",
+                )?;
             }
         }
         "ShaderNodeBackground" | "ShaderNodeEmission" => {
             let c = engine.create_input_socket(node, "NodeSocketColor", "Color", "Color")?;
             engine.set_socket_color(c, [1.0, 1.0, 1.0, 1.0])?;
             let st = engine.create_input_socket(node, "NodeSocketFloat", "Strength", "Strength")?;
-            engine.set_socket_float(st, 1.0)? ;
+            engine.set_socket_float(st, 1.0)?;
             let out = if idname == "ShaderNodeBackground" {
                 "Background"
             } else {
@@ -2999,7 +3146,8 @@ fn populate_default_node_sockets(
         }
         "CompositorNodeGlare" => {
             engine.create_input_socket(node, "NodeSocketColor", "Image", "Image")?;
-            let th = engine.create_input_socket(node, "NodeSocketFloat", "Threshold", "Threshold")?;
+            let th =
+                engine.create_input_socket(node, "NodeSocketFloat", "Threshold", "Threshold")?;
             engine.set_socket_float(th, 1.0)?;
             let sz = engine.create_input_socket(node, "NodeSocketFloat", "Size", "Size")?;
             engine.set_socket_float(sz, 0.5)?;
@@ -3054,7 +3202,9 @@ fn populate_default_node_sockets(
 /// when `script.run` was given a `root`). Never called for file-carried `.blend` programs.
 fn resolve_caller_media_path(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<std::path::PathBuf> {
     if run.policy.confined() {
-        return Err(ShimError::unsupported("file access denied in confined script"));
+        return Err(ShimError::unsupported(
+            "file access denied in confined script",
+        ));
     }
     if raw_path.is_empty() {
         return Err(ShimError::unsupported(format!(
@@ -3090,10 +3240,7 @@ fn resolve_caller_media_path(run: &Run<'_>, raw_path: &str, what: &str) -> Rna<s
     Ok(candidate)
 }
 
-fn image_pixels_for_run(
-    run: &Run<'_>,
-    image: Handle,
-) -> Rna<ba_core::dom::media::ImagePixels> {
+fn image_pixels_for_run(run: &Run<'_>, image: Handle) -> Rna<ba_core::dom::media::ImagePixels> {
     if let Ok(pixels) = run.engine.image_pixels(image) {
         return Ok(pixels);
     }
@@ -3145,16 +3292,16 @@ fn image_load(args: Vec<HostValue>) -> Host {
                     if ep == path {
                         return Ok(existing);
                     }
-                    if let (Some(c), Ok(er)) = (&canon, resolve_caller_media_path(run, &ep, "images.load"))
+                    if let (Some(c), Ok(er)) =
+                        (&canon, resolve_caller_media_path(run, &ep, "images.load"))
                         && std::fs::canonicalize(&er).ok().as_ref() == Some(c)
                     {
                         return Ok(existing);
                     }
                 }
             }
-            let bytes = std::fs::read(&resolved).map_err(|e| {
-                ShimError::unsupported(format!("Cannot read '{path}': {e}"))
-            })?;
+            let bytes = std::fs::read(&resolved)
+                .map_err(|e| ShimError::unsupported(format!("Cannot read '{path}': {e}")))?;
             let pixels = ba_core::dom::media::decode_image_pixels(&bytes).map_err(|e| {
                 ShimError::unsupported(format!("Cannot read '{path}': {}", e.message))
             })?;
@@ -3168,7 +3315,9 @@ fn image_load(args: Vec<HostValue>) -> Host {
             run.commands.media_imported(run.engine, Some(&resolved));
             Ok(made)
         })();
-        step_res.map(|h| wrap_record(run, h)).map_err(|e| thrown(&e))
+        step_res
+            .map(|h| wrap_record(run, h))
+            .map_err(|e| thrown(&e))
     });
     outcome.unwrap_or_else(|| Err(not_serving("D.images.load")))
 }
@@ -3195,7 +3344,8 @@ fn font_load(args: Vec<HostValue>) -> Host {
                     if ep == path {
                         return Ok(existing);
                     }
-                    if let (Some(c), Ok(er)) = (&canon, resolve_caller_media_path(run, &ep, "fonts.load"))
+                    if let (Some(c), Ok(er)) =
+                        (&canon, resolve_caller_media_path(run, &ep, "fonts.load"))
                         && std::fs::canonicalize(&er).ok().as_ref() == Some(c)
                     {
                         return Ok(existing);
@@ -3212,7 +3362,9 @@ fn font_load(args: Vec<HostValue>) -> Host {
             run.commands.media_imported(run.engine, Some(&resolved));
             Ok(made)
         })();
-        step_res.map(|h| wrap_record(run, h)).map_err(|e| thrown(&e))
+        step_res
+            .map(|h| wrap_record(run, h))
+            .map_err(|e| thrown(&e))
     });
     outcome.unwrap_or_else(|| Err(not_serving("D.fonts.load")))
 }
@@ -3225,7 +3377,10 @@ fn image_pack(args: Vec<HostValue>) -> Host {
         if let Some(error) = run.policy.function_refusal("Image", "pack") {
             return Err(refused(run, error));
         }
-        let handle = run.refs.record(number(&args, 0).map_err(|e| thrown(&e))?).map_err(|e| thrown(&e))?;
+        let handle = run
+            .refs
+            .record(number(&args, 0).map_err(|e| thrown(&e))?)
+            .map_err(|e| thrown(&e))?;
         let step_res = (|| -> Rna<()> {
             let ephemeral = run.engine.image_is_ephemeral_packed(handle);
             let dirty = run.engine.image_is_dirty(handle);
@@ -3248,9 +3403,8 @@ fn image_pack(args: Vec<HostValue>) -> Host {
             } else {
                 let raw = run.engine.image_filepath(handle)?;
                 let resolved = resolve_caller_media_path(run, &raw, "Image.pack")?;
-                let bytes = std::fs::read(&resolved).map_err(|e| {
-                    ShimError::unsupported(format!("Cannot pack '{raw}': {e}"))
-                })?;
+                let bytes = std::fs::read(&resolved)
+                    .map_err(|e| ShimError::unsupported(format!("Cannot pack '{raw}': {e}")))?;
                 let _ = ba_core::dom::media::decode_image_pixels(&bytes)?;
                 run.engine.set_image_packed_bytes(handle, &bytes)?;
                 run.engine.image_clear_dirty(handle, true);
@@ -3258,7 +3412,9 @@ fn image_pack(args: Vec<HostValue>) -> Host {
             run.touched = true;
             Ok(())
         })();
-        step_res.map(|()| HostValue::Undefined).map_err(|e| thrown(&e))
+        step_res
+            .map(|()| HostValue::Undefined)
+            .map_err(|e| thrown(&e))
     });
     outcome.unwrap_or_else(|| Err(not_serving("Image.pack")))
 }
@@ -3286,7 +3442,10 @@ fn image_size(args: Vec<HostValue>) -> Host {
                 (v.int("gen_x").max(0) as f64, v.int("gen_y").max(0) as f64)
             }
         };
-        Ok(HostValue::array([HostValue::Number(w), HostValue::Number(h)]))
+        Ok(HostValue::array([
+            HostValue::Number(w),
+            HostValue::Number(h),
+        ]))
     })
 }
 
@@ -3329,7 +3488,10 @@ fn write_image_pixels(
     let was_unpacked = run.engine.image_packed_bytes(handle)?.is_none()
         || run.engine.image_is_ephemeral_packed(handle);
     let is_float = run.engine.value(handle)?.int("gen_flag") & 1 != 0
-        || pixels.rgba.iter().any(|&v| !(0.0..=1.0).contains(&v) || (v * 255.0 - (v * 255.0).round()).abs() > 1e-4);
+        || pixels
+            .rgba
+            .iter()
+            .any(|&v| !(0.0..=1.0).contains(&v) || (v * 255.0 - (v * 255.0).round()).abs() > 1e-4);
     let fmt = if is_float { "OPEN_EXR" } else { "PNG" };
     run.engine.set_image_pixels_as(handle, pixels, fmt)?;
     run.engine.image_mark_painted(handle, was_unpacked);
@@ -3366,7 +3528,10 @@ fn image_pixels_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<
         return Err(cx.error("imgpx: expected image handle"));
     };
     let write = args.get(2).as_bool() == Some(true);
-    let kind = cx.text(args.get(3)).map(|t| t.into_owned()).unwrap_or_default();
+    let kind = cx
+        .text(args.get(3))
+        .map(|t| t.into_owned())
+        .unwrap_or_default();
     if kind != "Float32Array" {
         return Err(fail(
             cx,
@@ -3579,7 +3744,9 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
         let idx = index as usize;
         if let Some(layer) = collection.strip_prefix("uv_layers.") {
             let _ = layer;
-            let vals = run.engine.foreach_get_floats(handle, &collection, "uv", 2)?;
+            let vals = run
+                .engine
+                .foreach_get_floats(handle, &collection, "uv", 2)?;
             let start = idx
                 .checked_mul(2)
                 .filter(|&s| s + 2 <= vals.len())
@@ -3652,7 +3819,9 @@ fn mesh_elem_get(args: Vec<HostValue>) -> Host {
                 Ok(HostValue::from_json(&json!(p)))
             }
             ("vertices", "normal") => {
-                let vals = run.engine.foreach_get_floats(handle, "vertices", "normal", 3)?;
+                let vals = run
+                    .engine
+                    .foreach_get_floats(handle, "vertices", "normal", 3)?;
                 let s = idx
                     .checked_mul(3)
                     .filter(|&s| s + 3 <= vals.len())
@@ -3727,7 +3896,10 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
             return Err(ShimError::range("mesh element index out of range"));
         }
         let idx = index as usize;
-        let val = to_json(args.get(4).ok_or_else(|| ShimError::value("missing value"))?)?;
+        let val = to_json(
+            args.get(4)
+                .ok_or_else(|| ShimError::value("missing value"))?,
+        )?;
         let parse_floats = |expected: usize| -> Rna<Vec<f32>> {
             let arr = val
                 .as_array()
@@ -3745,13 +3917,16 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
         run.touched = true;
         if collection.starts_with("uv_layers.") {
             let pair = parse_floats(2)?;
-            let mut vals = run.engine.foreach_get_floats(handle, &collection, "uv", 2)?;
+            let mut vals = run
+                .engine
+                .foreach_get_floats(handle, &collection, "uv", 2)?;
             let s = idx
                 .checked_mul(2)
                 .filter(|&s| s + 2 <= vals.len())
                 .ok_or_else(|| ShimError::range("UV index out of range"))?;
             vals[s..s + 2].copy_from_slice(&pair);
-            run.engine.foreach_set_floats(handle, &collection, "uv", &vals)?;
+            run.engine
+                .foreach_set_floats(handle, &collection, "uv", &vals)?;
             return Ok(HostValue::Undefined);
         }
         if let Some(attr_name) = collection.strip_prefix("attributes.") {
@@ -3768,7 +3943,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 "FLOAT_COLOR" | "BYTE_COLOR" => {
                     let item = parse_floats(4)?;
                     let mut vals =
-                        run.engine.foreach_get_floats(handle, &collection, "color", 4)?;
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "color", 4)?;
                     vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
                     run.engine
                         .foreach_set_floats(handle, &collection, "color", &vals)?;
@@ -3776,7 +3952,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 "FLOAT_VECTOR" => {
                     let item = parse_floats(3)?;
                     let mut vals =
-                        run.engine.foreach_get_floats(handle, &collection, "vector", 3)?;
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "vector", 3)?;
                     vals[idx * 3..idx * 3 + 3].copy_from_slice(&item);
                     run.engine
                         .foreach_set_floats(handle, &collection, "vector", &vals)?;
@@ -3784,7 +3961,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 "FLOAT2" => {
                     let item = parse_floats(2)?;
                     let mut vals =
-                        run.engine.foreach_get_floats(handle, &collection, "vector", 2)?;
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "vector", 2)?;
                     vals[idx * 2..idx * 2 + 2].copy_from_slice(&item);
                     run.engine
                         .foreach_set_floats(handle, &collection, "vector", &vals)?;
@@ -3792,7 +3970,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                 "QUATERNION" => {
                     let item = parse_floats(4)?;
                     let mut vals =
-                        run.engine.foreach_get_floats(handle, &collection, "value", 4)?;
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "value", 4)?;
                     vals[idx * 4..idx * 4 + 4].copy_from_slice(&item);
                     run.engine
                         .foreach_set_floats(handle, &collection, "value", &vals)?;
@@ -3804,7 +3983,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                         .ok_or_else(|| ShimError::value("expected a finite number"))?
                         as f32;
                     let mut vals =
-                        run.engine.foreach_get_floats(handle, &collection, "value", 1)?;
+                        run.engine
+                            .foreach_get_floats(handle, &collection, "value", 1)?;
                     vals[idx] = f;
                     run.engine
                         .foreach_set_floats(handle, &collection, "value", &vals)?;
@@ -3814,8 +3994,9 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                         .as_i64()
                         .and_then(|n| i32::try_from(n).ok())
                         .ok_or_else(|| ShimError::value("expected an integer"))?;
-                    let mut vals =
-                        run.engine.foreach_get_ints(handle, &collection, "value", 1)?;
+                    let mut vals = run
+                        .engine
+                        .foreach_get_ints(handle, &collection, "value", 1)?;
                     vals[idx] = n;
                     run.engine
                         .foreach_set_ints(handle, &collection, "value", &vals)?;
@@ -3826,8 +4007,9 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                         .map(i32::from)
                         .or_else(|| val.as_i64().map(|n| i32::from(n != 0)))
                         .ok_or_else(|| ShimError::value("expected a boolean"))?;
-                    let mut vals =
-                        run.engine.foreach_get_ints(handle, &collection, "value", 1)?;
+                    let mut vals = run
+                        .engine
+                        .foreach_get_ints(handle, &collection, "value", 1)?;
                     vals[idx] = b;
                     run.engine
                         .foreach_set_ints(handle, &collection, "value", &vals)?;
@@ -3839,13 +4021,16 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
         match (collection.as_str(), attr.as_str()) {
             ("vertices", "co" | "normal") => {
                 let item = parse_floats(3)?;
-                let mut vals = run.engine.foreach_get_floats(handle, "vertices", &attr, 3)?;
+                let mut vals = run
+                    .engine
+                    .foreach_get_floats(handle, "vertices", &attr, 3)?;
                 let s = idx
                     .checked_mul(3)
                     .filter(|&s| s + 3 <= vals.len())
                     .ok_or_else(|| ShimError::range("vertex index out of range"))?;
                 vals[s..s + 3].copy_from_slice(&item);
-                run.engine.foreach_set_floats(handle, "vertices", &attr, &vals)?;
+                run.engine
+                    .foreach_set_floats(handle, "vertices", &attr, &vals)?;
             }
             ("polygons", "material_index") => {
                 let n = val
@@ -3853,7 +4038,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                     .and_then(|n| i32::try_from(n).ok())
                     .ok_or_else(|| ShimError::value("expected an integer"))?;
                 let mut vals =
-                    run.engine.foreach_get_ints(handle, "polygons", "material_index", 1)?;
+                    run.engine
+                        .foreach_get_ints(handle, "polygons", "material_index", 1)?;
                 let slot = vals
                     .get_mut(idx)
                     .ok_or_else(|| ShimError::range("polygon index out of range"))?;
@@ -3872,7 +4058,8 @@ fn mesh_elem_set(args: Vec<HostValue>) -> Host {
                     .get_mut(idx)
                     .ok_or_else(|| ShimError::range("element index out of range"))?;
                 *slot = b;
-                run.engine.foreach_set_ints(handle, &collection, &attr, &vals)?;
+                run.engine
+                    .foreach_set_ints(handle, &collection, &attr, &vals)?;
             }
             _ => {
                 return Err(ShimError::read_only(format!("{collection}.{attr}")));
@@ -3969,7 +4156,9 @@ fn driver_variable_type(args: Vec<HostValue>) -> Host {
 fn driver_target_len(args: Vec<HostValue>) -> Host {
     step("DriverVariable", |run| {
         let var = run.refs.record(number(&args, 0)?)?;
-        Ok(HostValue::Number(run.engine.driver_target_count(var)? as f64))
+        Ok(HostValue::Number(
+            run.engine.driver_target_count(var)? as f64
+        ))
     })
 }
 
@@ -4030,6 +4219,46 @@ fn driver_target_bone(args: Vec<HostValue>) -> Host {
     })
 }
 
+fn driver_target_prop(args: Vec<HostValue>) -> Host {
+    step("DriverTarget", |run| {
+        let var = run.refs.record(number(&args, 0)?)?;
+        let idx = number(&args, 1)? as usize;
+        let prop = text(&args, 2)?;
+        match args.get(3) {
+            None | Some(HostValue::Undefined) => {
+                let val = match prop.as_str() {
+                    "transform_type" => run.engine.driver_target_transform_type(var, idx)?,
+                    "transform_space" => run.engine.driver_target_transform_space(var, idx)?,
+                    "rotation_mode" => run.engine.driver_target_rotation_mode(var, idx)?,
+                    "id_type" => run.engine.driver_target_id_type(var, idx)?,
+                    "context_property" => run.engine.driver_target_context_property(var, idx)?,
+                    _ => return Err(ShimError::invalid("unknown DriverTarget property")),
+                };
+                Ok(HostValue::from(val))
+            }
+            Some(_) => {
+                let v = text(&args, 3)?;
+                match prop.as_str() {
+                    "transform_type" => {
+                        run.engine.driver_set_target_transform_type(var, idx, &v)?
+                    }
+                    "transform_space" => {
+                        run.engine.driver_set_target_transform_space(var, idx, &v)?
+                    }
+                    "rotation_mode" => run.engine.driver_set_target_rotation_mode(var, idx, &v)?,
+                    "id_type" => run.engine.driver_set_target_id_type(var, idx, &v)?,
+                    "context_property" => run
+                        .engine
+                        .driver_set_target_context_property(var, idx, &v)?,
+                    _ => return Err(ShimError::invalid("unknown DriverTarget property")),
+                }
+                run.touched = true;
+                Ok(HostValue::Undefined)
+            }
+        }
+    })
+}
+
 fn idprop_ui(args: Vec<HostValue>) -> Host {
     step("id_properties_ui", |run| {
         let handle = run.refs.record(number(&args, 0)?)?;
@@ -4071,7 +4300,9 @@ fn action_fcurve_ensure(args: Vec<HostValue>) -> Host {
 fn fcurve_kp_len(args: Vec<HostValue>) -> Host {
     step("keyframe_points", |run| {
         let curve = run.refs.record(number(&args, 0)?)?;
-        Ok(HostValue::Number(run.engine.fcurve_keyframe_count(curve)? as f64))
+        Ok(HostValue::Number(
+            run.engine.fcurve_keyframe_count(curve)? as f64
+        ))
     })
 }
 
@@ -4080,10 +4311,13 @@ fn fcurve_kp_add(args: Vec<HostValue>) -> Host {
         let curve = run.refs.record(number(&args, 0)?)?;
         let count = number(&args, 1)?;
         if !count.is_finite() || count.fract() != 0. || count < 0. {
-            return Err(ShimError::value("keyframe_points.add(count): count is a non-negative integer"));
+            return Err(ShimError::value(
+                "keyframe_points.add(count): count is a non-negative integer",
+            ));
         }
         run.touched = true;
-        run.engine.fcurve_keyframe_points_add(curve, count as usize)?;
+        run.engine
+            .fcurve_keyframe_points_add(curve, count as usize)?;
         Ok(HostValue::Undefined)
     })
 }
@@ -4112,7 +4346,9 @@ fn fcurve_kp_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>
     if attr != "co" {
         return Err(fail(
             cx,
-            &ShimError::unsupported(format!("keyframe_points.foreach('{attr}'): only 'co' is supported")),
+            &ShimError::unsupported(format!(
+                "keyframe_points.foreach('{attr}'): only 'co' is supported"
+            )),
         ));
     }
     let Some(bytes) = cx.bytes_mut(args.get(2)) else {
@@ -4173,7 +4409,10 @@ fn fcurve_kp_set(args: Vec<HostValue>) -> Host {
             return Err(ShimError::range("keyframe index out of range"));
         }
         let i = idx as usize;
-        let val = to_json(args.get(2).ok_or_else(|| ShimError::value("expected 2 numbers"))?)?;
+        let val = to_json(
+            args.get(2)
+                .ok_or_else(|| ShimError::value("expected 2 numbers"))?,
+        )?;
         let arr = val
             .as_array()
             .filter(|a| a.len() == 2)
@@ -4245,11 +4484,20 @@ fn image_scale_fn(args: Vec<HostValue>) -> Host {
         let handle = run.refs.record(number(&args, 0)?)?;
         let w = number(&args, 1)?;
         let h = number(&args, 2)?;
-        if !w.is_finite() || !h.is_finite() || w.fract() != 0.0 || h.fract() != 0.0 || w < 1.0 || h < 1.0 {
-            return Err(ShimError::range("Image.scale(width, height): dimensions must be positive integers"));
+        if !w.is_finite()
+            || !h.is_finite()
+            || w.fract() != 0.0
+            || h.fract() != 0.0
+            || w < 1.0
+            || h < 1.0
+        {
+            return Err(ShimError::range(
+                "Image.scale(width, height): dimensions must be positive integers",
+            ));
         }
         let current = image_pixels_for_run(run, handle)?;
-        run.engine.image_scale(handle, w as u32, h as u32, &current)?;
+        run.engine
+            .image_scale(handle, w as u32, h as u32, &current)?;
         run.touched = true;
         Ok(HostValue::Undefined)
     })
@@ -4401,7 +4649,9 @@ fn shape_key_clear_fn(args: Vec<HostValue>) -> Host {
 fn shape_key_len_fn(args: Vec<HostValue>) -> Host {
     step("ShapeKey", |run| {
         let kb = run.refs.record(number(&args, 0)?)?;
-        Ok(HostValue::Number(run.engine.key_block_points(kb)?.len() as f64))
+        Ok(HostValue::Number(
+            run.engine.key_block_points(kb)?.len() as f64
+        ))
     })
 }
 
@@ -4421,15 +4671,24 @@ fn shape_key_set_fn(args: Vec<HostValue>) -> Host {
     step("ShapeKey", |run| {
         let kb = run.refs.record(number(&args, 0)?)?;
         let idx = number(&args, 1)? as usize;
-        let val = to_json(args.get(2).ok_or_else(|| ShimError::value("expected 3 numbers"))?)?;
+        let val = to_json(
+            args.get(2)
+                .ok_or_else(|| ShimError::value("expected 3 numbers"))?,
+        )?;
         let arr = val
             .as_array()
             .filter(|a| a.len() == 3)
             .ok_or_else(|| ShimError::value("expected [x, y, z]"))?;
         let co = [
-            arr[0].as_f64().ok_or_else(|| ShimError::value("expected number"))? as f32,
-            arr[1].as_f64().ok_or_else(|| ShimError::value("expected number"))? as f32,
-            arr[2].as_f64().ok_or_else(|| ShimError::value("expected number"))? as f32,
+            arr[0]
+                .as_f64()
+                .ok_or_else(|| ShimError::value("expected number"))? as f32,
+            arr[1]
+                .as_f64()
+                .ok_or_else(|| ShimError::value("expected number"))? as f32,
+            arr[2]
+                .as_f64()
+                .ok_or_else(|| ShimError::value("expected number"))? as f32,
         ];
         run.touched = true;
         run.engine.key_block_set_point(kb, idx, co)?;
@@ -4452,7 +4711,10 @@ fn shape_key_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>
         return Err(cx.error("skforeach: invalid arguments"));
     };
     if attr != "co" || kind != "Float32Array" {
-        return Err(fail(cx, &ShimError::value("ShapeKey.data.foreach_get/set requires ('co', Float32Array)")));
+        return Err(fail(
+            cx,
+            &ShimError::value("ShapeKey.data.foreach_get/set requires ('co', Float32Array)"),
+        ));
     }
     let write = args.get(3).as_bool() == Some(true);
     let Some(bytes) = cx.bytes_mut(args.get(2)) else {
@@ -4473,7 +4735,12 @@ fn shape_key_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>
                     bytes.len() / 4
                 )));
             }
-            for (slot, val) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(pts.iter().flatten()) {
+            for (slot, val) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(pts.iter().flatten())
+            {
                 *slot = val.to_le_bytes();
             }
             Ok(())
@@ -4528,7 +4795,8 @@ fn vg_active_index_fn(args: Vec<HostValue>) -> Host {
             return Err(ShimError::value("active_index expects an integer"));
         }
         run.touched = true;
-        run.engine.set_vertex_group_active_index(object, idx as i32)?;
+        run.engine
+            .set_vertex_group_active_index(object, idx as i32)?;
         Ok(HostValue::Undefined)
     })
 }
@@ -4570,10 +4838,13 @@ fn vg_add_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
         let (obj, gname, _) = vg_owner_object(run, vg)?;
-        let idx_json = to_json(args.get(1).ok_or_else(|| ShimError::value("expected vertex indices"))?)?;
-        let arr = idx_json
-            .as_array()
-            .ok_or_else(|| ShimError::value("VertexGroup.add: index expects an array of integers"))?;
+        let idx_json = to_json(
+            args.get(1)
+                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
+        )?;
+        let arr = idx_json.as_array().ok_or_else(|| {
+            ShimError::value("VertexGroup.add: index expects an array of integers")
+        })?;
         let mut indices = Vec::with_capacity(arr.len());
         for item in arr {
             let i = item
@@ -4591,7 +4862,11 @@ fn vg_add_fn(args: Vec<HostValue>) -> Host {
             "REPLACE" => 0,
             "ADD" => 1,
             "SUBTRACT" => 2,
-            _ => return Err(ShimError::value(format!("invalid assign type '{mode_str}'"))),
+            _ => {
+                return Err(ShimError::value(format!(
+                    "invalid assign type '{mode_str}'"
+                )));
+            }
         };
         let weights = vec![weight.clamp(0.0, 1.0); indices.len()];
         run.touched = true;
@@ -4605,10 +4880,13 @@ fn vg_remove_fn(args: Vec<HostValue>) -> Host {
     step("VertexGroup", |run| {
         let vg = run.refs.record(number(&args, 0)?)?;
         let (obj, gname, _) = vg_owner_object(run, vg)?;
-        let idx_json = to_json(args.get(1).ok_or_else(|| ShimError::value("expected vertex indices"))?)?;
-        let arr = idx_json
-            .as_array()
-            .ok_or_else(|| ShimError::value("VertexGroup.remove: index expects an array of integers"))?;
+        let idx_json = to_json(
+            args.get(1)
+                .ok_or_else(|| ShimError::value("expected vertex indices"))?,
+        )?;
+        let arr = idx_json.as_array().ok_or_else(|| {
+            ShimError::value("VertexGroup.remove: index expects an array of integers")
+        })?;
         let mut indices = Vec::with_capacity(arr.len());
         for item in arr {
             let i = item
@@ -4669,9 +4947,12 @@ fn ob_ray_cast_fn(args: Vec<HostValue>) -> Host {
                 .filter(|x| x.len() == 3)
                 .ok_or_else(|| ShimError::value("expected [x, y, z]"))?;
             Ok([
-                a[0].as_f64().ok_or_else(|| ShimError::value("expected number"))? as f32,
-                a[1].as_f64().ok_or_else(|| ShimError::value("expected number"))? as f32,
-                a[2].as_f64().ok_or_else(|| ShimError::value("expected number"))? as f32,
+                a[0].as_f64()
+                    .ok_or_else(|| ShimError::value("expected number"))? as f32,
+                a[1].as_f64()
+                    .ok_or_else(|| ShimError::value("expected number"))? as f32,
+                a[2].as_f64()
+                    .ok_or_else(|| ShimError::value("expected number"))? as f32,
             ])
         };
         let origin = parse3(args.get(1))?;
@@ -4690,7 +4971,10 @@ fn ob_ray_cast_fn(args: Vec<HostValue>) -> Host {
 fn curves_add_fn(args: Vec<HostValue>) -> Host {
     step("Curves", |run| {
         let cv = run.refs.record(number(&args, 0)?)?;
-        let j = to_json(args.get(1).ok_or_else(|| ShimError::value("expected sizes array"))?)?;
+        let j = to_json(
+            args.get(1)
+                .ok_or_else(|| ShimError::value("expected sizes array"))?,
+        )?;
         let arr = j
             .as_array()
             .ok_or_else(|| ShimError::value("add_curves(sizes): sizes expects an array of ints"))?;
@@ -4732,7 +5016,11 @@ fn curves_attr_new_fn(args: Vec<HostValue>) -> Host {
             "FLOAT2" => 2,
             "FLOAT_VECTOR" => 3,
             "FLOAT_COLOR" => 4,
-            _ => return Err(ShimError::unsupported(format!("Curves attribute type '{ty}' not supported"))),
+            _ => {
+                return Err(ShimError::unsupported(format!(
+                    "Curves attribute type '{ty}' not supported"
+                )));
+            }
         };
         let count = if domain == "CURVE" {
             run.engine.curves_curve_count(cv)?
@@ -4764,7 +5052,10 @@ fn curves_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, V
         return Err(cx.error("cvforeach: invalid arguments"));
     };
     if kind != "Float32Array" {
-        return Err(fail(cx, &ShimError::value("Curves foreach_get/set requires Float32Array")));
+        return Err(fail(
+            cx,
+            &ShimError::value("Curves foreach_get/set requires Float32Array"),
+        ));
     }
     let write = args.get(5).as_bool() == Some(true);
     let arr_val = args.get(4);
@@ -4780,7 +5071,9 @@ fn curves_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, V
             run.engine
                 .curves_attribute_set_floats(cv, &attr_name, &domain, width, &values)
         } else {
-            let values = run.engine.curves_attribute_get_floats(cv, &attr_name, width)?;
+            let values = run
+                .engine
+                .curves_attribute_get_floats(cv, &attr_name, width)?;
             let Some(bytes) = cx.bytes_mut(arr_val) else {
                 return Err(ShimError::value("expected Float32Array"));
             };
@@ -4903,6 +5196,7 @@ pub(super) fn functions() -> HostValue {
         ("drvtgtid", driver_target_id),
         ("drvtgtpath", driver_target_path),
         ("drvtgtbone", driver_target_bone),
+        ("drvtgtprop", driver_target_prop),
         ("imgload", image_load),
         ("fontload", font_load),
         ("imgpack", image_pack),

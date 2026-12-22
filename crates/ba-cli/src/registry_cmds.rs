@@ -53,6 +53,7 @@ Capabilities
   Render      ba render.frame | ba render.contact_sheet | ba render.sequence
   Spatial     ba spatial.clearance | ba spatial.section | ba camera.fit
   Checks      ba lint | ba image stats | ba image diff
+  Macros      ba macro list | ba macro run | ba macro save | ba macro record
   Assets      ba asset.import | ba asset.export | ba export.glb
   Edit        ba edit (video and audio)
   Physics     ba fluid | ba rigid | ba cloth | ba softbody

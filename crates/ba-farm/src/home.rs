@@ -439,6 +439,10 @@ impl Home {
         ensure!(self.resume(s, peer)? == cloud, "revoked");
         if !self.can_register_cohort(cohort, cloud.is_some()) {
             s.reason = Some("abi_mismatch");
+            if let Some(id) = cloud {
+                s.reject_cloud_grant(id, "abi_mismatch");
+            }
+            self.0.changed.notify_waiters();
             return Ok(false);
         }
         // Never allow a 1-hop mesh tunnel to downgrade/clobber an open direct QUIC link.
@@ -1652,7 +1656,11 @@ impl Home {
             .swarm
             .participants
             .values()
-            .find(|a| s.peers.get(&a.id).is_some_and(|p| p.last_scene == Some(o.source)))
+            .find(|a| {
+                s.peers
+                    .get(&a.id)
+                    .is_some_and(|p| p.last_scene == Some(o.source))
+            })
             .map(|a| a.id)
             .or_else(|| {
                 run.swarm
@@ -1742,16 +1750,17 @@ impl Home {
                     self.authorize(&state, o)?;
                     let skips_home = state.runs[&run].skips_home();
                     if skips_home {
-                        let leader_alive = state.runs[&run].calibration_leader.is_some_and(|leader| {
-                            !state.runs[&run].declined.contains(&leader)
-                                && state.peers.values().any(|p| {
-                                    let peer_key = p.reconnecting_owner.unwrap_or(p.owner).peer;
-                                    peer_key == leader
-                                        && (p.conn.open()
-                                            || (p.state == "reconnecting"
-                                                && !p.health_status.is_dead()))
-                                })
-                        });
+                        let leader_alive =
+                            state.runs[&run].calibration_leader.is_some_and(|leader| {
+                                !state.runs[&run].declined.contains(&leader)
+                                    && state.peers.values().any(|p| {
+                                        let peer_key = p.reconnecting_owner.unwrap_or(p.owner).peer;
+                                        peer_key == leader
+                                            && (p.conn.open()
+                                                || (p.state == "reconnecting"
+                                                    && !p.health_status.is_dead()))
+                                    })
+                            });
                         let r = state.runs.get_mut(&run).unwrap();
                         if r.scheduler.is_done(0) {
                             break;

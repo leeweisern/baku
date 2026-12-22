@@ -629,8 +629,7 @@ async fn cloud_only_skips_home_rendering_and_crosschecks_cloud_pods() -> Result<
     let (pod2, t2) = spawn_optix_pod("optix-2", OPTIX_B, 128, tok2).await?;
     wait(|| home.invite_state(&id1) == "idle" && home.invite_state(&id2) == "idle").await?;
 
-    let strict_single =
-        home.permit_with_options("film", DOC, std::slice::from_ref(&id1), true)?;
+    let strict_single = home.permit_with_options("film", DOC, std::slice::from_ref(&id1), true)?;
     let mut strict_spec = spec();
     strict_spec.calibration = ba_protocol::farm::Calibration::Strict;
     assert!(!home.can_start_cloud("film", &strict_single, &strict_spec));
@@ -721,6 +720,186 @@ async fn cloud_only_skips_home_rendering_and_crosschecks_cloud_pods() -> Result<
     pod1.shutdown().await?;
     pod2.shutdown().await?;
     pod3.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cpu_only_home_admits_mixed_gpu_cloud_cohorts_and_fails_fast_on_abi_mismatch() -> Result<()>
+{
+    const NATIVE_CPU_ABI: Hash = [0x11; 32];
+    const MIXED_CPU_ABI: Hash = [0x22; 32];
+    const MIXED_GPU_ABI: Hash = [0x33; 32];
+    const STALE_GPU_ABI: Hash = [0x44; 32];
+
+    const HOME_CPU_ONLY: Cohort = Cohort {
+        abi: NATIVE_CPU_ABI,
+        profile: [2; 32],
+        device: Device::Cpu,
+    };
+    const CLOUD_OPTIX: Cohort = Cohort {
+        abi: MIXED_GPU_ABI,
+        profile: [10; 32],
+        device: Device::Optix,
+    };
+    const CLOUD_CUDA: Cohort = Cohort {
+        abi: MIXED_GPU_ABI,
+        profile: [11; 32],
+        device: Device::Cuda,
+    };
+    const CLOUD_METAL: Cohort = Cohort {
+        abi: MIXED_GPU_ABI,
+        profile: [12; 32],
+        device: Device::Metal,
+    };
+    const CLOUD_WRONG_GPU_ABI: Cohort = Cohort {
+        abi: STALE_GPU_ABI,
+        profile: [13; 32],
+        device: Device::Optix,
+    };
+    const CLOUD_SPOOFED_CPU_ABI: Cohort = Cohort {
+        abi: NATIVE_CPU_ABI,
+        profile: [14; 32],
+        device: Device::Optix,
+    };
+    const CLOUD_MIXED_CPU_ABI_ON_GPU: Cohort = Cohort {
+        abi: MIXED_CPU_ABI,
+        profile: [15; 32],
+        device: Device::Optix,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let trust = Trust::open(&tmp.path().join("home"), Role::Home)?;
+    let home = Home::new(trust, tmp.path().join("runs"), vec![HOME_CPU_ONLY])?
+        .with_mixed_profiles(false)
+        .with_mixed_gpu_profiles(true)
+        .with_mixed_gpu_abi(Some(MIXED_GPU_ABI))
+        .with_document_check(|name, id| name == "film" && id == DOC);
+
+    // Direct cohort admission & run-matching checks on a CPU-only Home:
+    for valid_cloud_gpu in [CLOUD_OPTIX, CLOUD_CUDA, CLOUD_METAL] {
+        assert!(home.can_register_cohort(valid_cloud_gpu, true));
+        assert!(!home.can_register_cohort(valid_cloud_gpu, false));
+        assert!(home.matches_for_run(valid_cloud_gpu, valid_cloud_gpu.device, true));
+        assert!(home.matches_for_run(valid_cloud_gpu, Device::Optix, true));
+        assert!(!home.matches_for_run(valid_cloud_gpu, valid_cloud_gpu.device, false));
+    }
+    for bad in [
+        CLOUD_WRONG_GPU_ABI,
+        CLOUD_SPOOFED_CPU_ABI,
+        CLOUD_MIXED_CPU_ABI_ON_GPU,
+    ] {
+        assert!(!home.can_register_cohort(bad, true));
+        assert!(!home.matches_for_run(bad, Device::Optix, true));
+    }
+
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+
+    // 1. Genuine ABI mismatch fails fast immediately (invite_state transitions
+    //    from "pending" to "gone" and records "abi_mismatch" without hanging).
+    let (bad_id, bad_tok) = home.invite("film", DOC, addr.clone(), 600)?;
+    assert_eq!(home.invite_state(&bad_id), "pending");
+    assert_eq!(home.invite_rejection(&bad_id), None);
+    let bad_worker = Arc::new(
+        Worker::bind(
+            Trust::open(&tmp.path().join("bad-pod"), Role::Worker)?,
+            NET,
+            tmp.path().join("bad-cas"),
+            CLOUD_WRONG_GPU_ABI,
+            CloudGpuLane {
+                pixel_val: 90,
+                rendered: std::sync::atomic::AtomicUsize::new(0),
+            },
+        )
+        .await?,
+    );
+    let bad_session = bad_worker.connect(Some(&bad_tok)).await?;
+    let bad_res = timeout(Duration::from_secs(5), bad_worker.serve(bad_session)).await?;
+    assert!(
+        bad_res.is_err(),
+        "incompatible cloud worker must be rejected"
+    );
+    assert_eq!(home.invite_state(&bad_id), "gone");
+    assert_eq!(home.invite_rejection(&bad_id), Some("abi_mismatch"));
+    assert_eq!(home.snapshot()["reason"], "abi_mismatch");
+    assert_eq!(
+        bad_worker.snapshot()["workers"][0]["reason"],
+        "abi_mismatch"
+    );
+    // expire_invites preserves the rejection diagnostic within TTL while keeping state "gone".
+    home.expire_invites();
+    assert_eq!(home.invite_state(&bad_id), "gone");
+    assert_eq!(home.invite_rejection(&bad_id), Some("abi_mismatch"));
+    assert!(home.revoke(&bad_id)?);
+    assert_eq!(home.invite_rejection(&bad_id), None);
+    bad_worker.shutdown().await?;
+
+    // 2. Matching mixed-gpu/1 OptiX + CUDA cloud pods pair cleanly with the
+    //    CPU-only Home and render a full --cloud-only job end-to-end.
+    let (id1, tok1) = home.invite("film", DOC, addr.clone(), 600)?;
+    let (id2, tok2) = home.invite("film", DOC, addr, 600)?;
+    let spawn_pod = |name: &'static str, cohort: Cohort, ticket: String| {
+        let root = tmp.path().to_path_buf();
+        async move {
+            let w = Arc::new(
+                Worker::bind(
+                    Trust::open(&root.join(name), Role::Worker)?,
+                    NET,
+                    root.join(format!("{name}-cas")),
+                    cohort,
+                    CloudGpuLane {
+                        pixel_val: 144,
+                        rendered: std::sync::atomic::AtomicUsize::new(0),
+                    },
+                )
+                .await?,
+            );
+            let session = w.connect(Some(&ticket)).await?;
+            let peer = w.clone();
+            let task = tokio::spawn(async move { peer.serve(session).await });
+            Ok::<_, anyhow::Error>((w, task))
+        }
+    };
+    let (pod1, t1) = spawn_pod("good-optix", CLOUD_OPTIX, tok1).await?;
+    let (pod2, t2) = spawn_pod("good-cuda", CLOUD_CUDA, tok2).await?;
+    wait(|| home.invite_state(&id1) == "idle" && home.invite_state(&id2) == "idle").await?;
+
+    let permit = home.permit_with_options("film", DOC, &[id1.clone(), id2.clone()], true)?;
+    let mut run_spec = spec();
+    run_spec.frames = vec![1, 2, 3, 4];
+    run_spec.calibration = ba_protocol::farm::Calibration::Strict;
+    assert!(home.can_start_cloud("film", &permit, &run_spec));
+    let mut run = home
+        .start_cloud_bytes(run_spec, None, &permit, SCENE)?
+        .context("start cloud-only run from CPU-only Home")?;
+    let mut verified = 0;
+    loop {
+        match timeout(Duration::from_secs(10), run.next()).await?? {
+            Event::Render { .. } => panic!("CPU-only Home must render 0 frames in --cloud-only"),
+            Event::Verified { .. } => verified += 1,
+            Event::Complete => break,
+        }
+    }
+    assert_eq!(verified, 4);
+    drop(run);
+    let job = &home.snapshot()["jobs"][0];
+    assert_eq!(job["home_frames"], 0);
+    assert_eq!(job["skip_home"], true);
+    assert!(
+        matches!(job["cycles"].as_str(), Some("OPTIX" | "CUDA")),
+        "unexpected effective cloud GPU backend: {job}"
+    );
+    assert_eq!(job["calibration_mode"], "cloud_crosscheck");
+
+    for id in [&id1, &id2] {
+        let _ = home.revoke(id);
+    }
+    for task in [t1, t2] {
+        let _ = timeout(Duration::from_secs(5), task).await;
+    }
+    pod1.shutdown().await?;
+    pod2.shutdown().await?;
     server.shutdown().await?;
     Ok(())
 }

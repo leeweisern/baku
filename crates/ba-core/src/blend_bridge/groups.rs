@@ -120,10 +120,22 @@ fn port<'a>(sockets: &'a [Socket], identifier: &str) -> Option<&'a Socket> {
     sockets.iter().find(|s| s.identifier == identifier)
 }
 
+fn scene_frame(file: &Blend<'_>) -> f32 {
+    let sc = file
+        .ids("GLOB")
+        .next()
+        .and_then(|v| v.follow("curscene"))
+        .filter(|v| v.ty() == "Scene")
+        .or_else(|| file.ids("SC").next());
+    sc.map_or(1.0, |s| s.int("r.cfra") as f32 + s.float("r.subframe"))
+}
+
 fn inline(file: &Blend<'_>, flat: &mut Flat, index: usize, next: &mut u64) -> Option<()> {
     let tree = &mut flat.tree;
     let group = tree.nodes.remove(index);
-    let inner = NodeTree::from_value(file.get(group.id).filter(|v| v.ty() == "bNodeTree")?);
+    let group_val = file.get(group.id).filter(|v| v.ty() == "bNodeTree")?;
+    let mut inner = NodeTree::from_value(group_val);
+    super::animation::sample_node_tree(file, group_val, scene_frame(file), &mut inner);
     let output = inner
         .nodes
         .iter()

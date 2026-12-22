@@ -518,6 +518,7 @@ CLI
   Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
+  Macros: ba macro run qa_audit <dir_or_glob>; ba macro run <preset_or_path> <inputs...> --out <dir> (zero-token parallel batch replay; ba macro list|show|save|record).
   ba update --check verifies signed checksums and compares versions without installing.
   ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
   After updating, run ba changelog --since <prev> for release notes, or use ba update --notes.

@@ -581,13 +581,16 @@ impl Broker {
         let names = names(&self.root)?;
         let trust = trust.with_names(names.clone())?;
         let cohorts = self.policy.home_cohorts(&self.config, launcher::cohort)?;
+        let mixed_gpu = self.policy.mixed(Device::Optix);
+        let mixed_gpu_abi = mixed_gpu.then(launcher::mixed_gpu_abi).transpose()?;
         let journal = self.state.join("runs");
         fs::create_dir_all(&journal)?;
         ba_farm::journal::Journal::sweep_abandoned(&journal)?;
         let home = Home::new(trust, journal, cohorts)?
             .with_peer_names(self.policy.peer_names.clone())
             .with_mixed_profiles(self.policy.mixed(Device::Cpu))
-            .with_mixed_gpu_profiles(self.policy.mixed(Device::Optix))
+            .with_mixed_gpu_profiles(mixed_gpu)
+            .with_mixed_gpu_abi(mixed_gpu_abi)
             .with_generation_check(
                 move |name, generation| matches!(names.lookup(name),Ok(Some(g)) if g==generation),
             )
@@ -1182,6 +1185,10 @@ pub fn entry() -> Result<()> {
             }
             Ok(()) => Ok(()),
         },
+        #[cfg(target_os = "linux")]
+        [mode, proxy, rest @ ..] if mode == "--render-child" => {
+            ba_farm::sandbox::linux::proxy_cycles_worker(Path::new(proxy), rest)
+        }
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, flag] if mode == "--farm-worker" && flag == "--ephemeral" => {
@@ -1557,4 +1564,53 @@ fn inherited_gpu_profile_failure_keeps_home_cpu_but_respects_pins() {
     };
     assert!(pinned.home_cohorts(&cfg, certify).is_err());
     assert_eq!(pinned.devices(&cfg).unwrap(), [Device::Cuda]);
+}
+
+#[test]
+fn cpu_only_home_computes_deterministic_mixed_gpu_abi_without_local_gpu() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ocio_a = dir.path().join("ocio-a");
+    let ocio_b = dir.path().join("ocio-b");
+    fs::write(&ocio_a, b"ocio_profile_version: 2\n")?;
+    fs::write(&ocio_b, b"ocio_profile_version: 2\nmodified: true\n")?;
+
+    let gpu_abi_1 = launcher::mixed_gpu_abi_for_ocio(&ocio_a)?;
+    let gpu_abi_2 = launcher::mixed_gpu_abi_for_ocio(&ocio_a)?;
+    let gpu_abi_other = launcher::mixed_gpu_abi_for_ocio(&ocio_b)?;
+    assert_eq!(gpu_abi_1, gpu_abi_2);
+    assert_ne!(gpu_abi_1, [0; 32]);
+    assert_ne!(gpu_abi_1, gpu_abi_other);
+
+    let cfg: BaConfig = serde_json::from_str(r#"{"gpu":"off"}"#)?;
+    let policy = Policy {
+        mixed: Some(true),
+        ..Default::default()
+    };
+    let cpu_native_abi = [0xaa; 32];
+    let cohorts = policy.home_cohorts(&cfg, |device, _| {
+        ensure!(device == Device::Cpu, "CPU-only Home must not probe GPUs");
+        Ok(ba_farm::broker::Cohort {
+            device,
+            abi: cpu_native_abi,
+            profile: [2; 32],
+        })
+    })?;
+    assert_eq!(cohorts.len(), 1);
+    assert_eq!(cohorts[0].device, Device::Cpu);
+    assert_ne!(cohorts[0].abi, gpu_abi_1);
+
+    let home = Home::new(
+        Trust::open(&dir.path().join("home"), Role::Home)?,
+        dir.path().join("runs"),
+        cohorts,
+    )?
+    .with_mixed_gpu_profiles(policy.mixed(Device::Optix))
+    .with_mixed_gpu_abi(Some(gpu_abi_1))
+    .with_document_check(|name, id| name == "shot" && id == [5; 16]);
+
+    let addr =
+        ba_farm::iroh::EndpointAddr::new(home.id()).with_ip_addr(([127, 0, 0, 1], 9000).into());
+    let (id, _) = home.invite("shot", [5; 16], addr, 60)?;
+    assert_eq!(home.invite_state(&id), "pending");
+    Ok(())
 }

@@ -24,6 +24,10 @@ struct CyclesProfile {
   bool fast_gi = false;
   int ao_bounces = 1, fast_gi_method = 0;
   float ao_energy = 1.0f, ao_distance = 10.0f;
+  bool adaptive_sampling = false;
+  float adaptive_threshold = 0.01f;
+  int adaptive_min_samples = 0;
+  float dither = 0.0f;
 
   bool operator==(const CyclesProfile &) const = default;
 
@@ -43,7 +47,28 @@ struct CyclesProfile {
         p.direct >> p.indirect >> p.filter >> p.exposure >> p.light_tree >> p.transparent_film >>
         p.world_mis >> p.map_resolution >> fast_gi >> p.ao_bounces >> method >> p.ao_energy >>
         p.ao_distance;
-    require(in && in.eof(), "invalid Cycles profile");
+    require(bool(in), "invalid Cycles profile");
+    std::string extra_tag;
+    if (in >> extra_tag) {
+      require(extra_tag == "cycles-v2", "invalid Cycles profile");
+      int adaptive = 0;
+      require(bool(in >> adaptive >> p.adaptive_threshold >> p.adaptive_min_samples) &&
+                  adaptive >= 0 && adaptive <= 1 &&
+                  std::isfinite(p.adaptive_threshold) && p.adaptive_threshold >= 0.0f &&
+                  p.adaptive_threshold <= 1.0f &&
+                  p.adaptive_min_samples >= 0 && p.adaptive_min_samples <= 4096,
+              "invalid adaptive sampling settings");
+      p.adaptive_sampling = adaptive != 0;
+      if (!in.eof()) {
+        float dither = 0.0f;
+        if (in >> dither) {
+          require(std::isfinite(dither) && dither >= 0.0f && dither <= 2.0f,
+                  "invalid dither settings");
+          p.dither = dither;
+        }
+      }
+    }
+    require(in.eof(), "invalid Cycles profile");
     require(fast_gi >= 0 && fast_gi <= 1 && method >= 0 && method <= 1 && p.ao_bounces >= 0 &&
                 p.ao_bounces <= 1024,
             "invalid Fast GI settings");

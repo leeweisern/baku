@@ -667,6 +667,7 @@ pub(crate) struct Shared {
     aliases: BTreeMap<String, String>,
     mixed_cpu: bool,
     mixed_gpu: bool,
+    mixed_gpu_abi: Option<Hash>,
     pub changed: Notify,
     pub handshakes: Semaphore,
     pub mesh_slots: Semaphore,
@@ -723,6 +724,7 @@ impl Home {
             aliases: BTreeMap::new(),
             mixed_cpu: false,
             mixed_gpu: false,
+            mixed_gpu_abi: None,
             changed: Notify::new(),
             handshakes: Semaphore::new(MAX_PEERS),
             mesh_slots: Semaphore::new(MAX_PEERS),
@@ -832,6 +834,26 @@ impl Home {
         self
     }
 
+    /// Record the release's deterministic `mixed-gpu/1` common ABI digest so
+    /// a CPU-only Home (with no local GPU cohort) can still admit and schedule
+    /// cloud GPU workers (`OptiX`, `CUDA`, `Metal`) when `mixed_gpu` is enabled.
+    pub fn with_mixed_gpu_abi(mut self, abi: Option<Hash>) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .mixed_gpu_abi = abi.filter(|&a| a != [0; 32]);
+        self
+    }
+
+    fn matches_mixed_gpu_abi(&self, peer: Cohort) -> bool {
+        self.0.mixed_gpu
+            && peer.valid()
+            && peer.device != Device::Cpu
+            && match self.0.mixed_gpu_abi {
+                Some(abi) => peer.abi == abi,
+                None => self.0.cohorts.iter().any(|ours| ours.abi == peer.abi),
+            }
+    }
+
     pub fn exact(&self, peer: Cohort, requested: Device) -> bool {
         peer.device == requested && self.0.cohorts.iter().any(|ours| ours.exact(peer))
     }
@@ -854,23 +876,17 @@ impl Home {
 
     pub(crate) fn can_register_cohort(&self, peer: Cohort, is_cloud: bool) -> bool {
         peer.valid()
-            && self.0.cohorts.iter().any(|ours| {
-                self.matches(peer, ours.device)
-                    || (is_cloud
-                        && self.0.mixed_gpu
-                        && peer.device != Device::Cpu
-                        && ours.abi == peer.abi)
-            })
+            && (self
+                .0
+                .cohorts
+                .iter()
+                .any(|ours| self.matches(peer, ours.device))
+                || (is_cloud && self.matches_mixed_gpu_abi(peer)))
     }
 
     pub(crate) fn matches_for_run(&self, peer: Cohort, requested: Device, skip_home: bool) -> bool {
         self.matches(peer, requested)
-            || (skip_home
-                && self.0.mixed_gpu
-                && peer.valid()
-                && peer.device != Device::Cpu
-                && requested != Device::Cpu
-                && self.0.cohorts.iter().any(|home| home.abi == peer.abi))
+            || (skip_home && requested != Device::Cpu && self.matches_mixed_gpu_abi(peer))
             || (skip_home
                 && self.0.mixed_cpu
                 && peer.valid()
@@ -1206,11 +1222,7 @@ impl Home {
                 p.owner == owner
                     && p.native.as_ref().map(|caps| caps.ocio_hash)
                         == run.bundle.manifest.bsg1_ocio()
-                    && self.matches_for_run(
-                        p.cohort,
-                        run.spec.recipe.device,
-                        run.access.skip_home,
-                    )
+                    && self.matches_for_run(p.cohort, run.spec.recipe.device, run.access.skip_home)
                     && (self.exact(p.cohort, run.spec.recipe.device)
                         || run.spec.recipe.product == crate::Product::Sequence)
                     && p.conn.open()

@@ -1825,7 +1825,12 @@ impl NativeEngine {
             "tile_size" => Ok(json!(raw.and_then(int_or).unwrap_or(2048))),
             "seed" => Ok(json!(raw.and_then(int_or).unwrap_or(0))),
             "use_animated_seed" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
-            "use_adaptive_sampling" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
+            "use_adaptive_sampling" => Ok(json!(raw.and_then(bool_or).unwrap_or(true))),
+            "adaptive_threshold" => Ok(json!(
+                raw.and_then(|v| v.as_f64().filter(|n| n.is_finite()))
+                    .unwrap_or(0.01)
+            )),
+            "adaptive_min_samples" => Ok(json!(raw.and_then(int_or).unwrap_or(0))),
             "use_osl" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
             "shading_system" => Ok(json!(raw.and_then(bool_or).unwrap_or(false))),
             other => raw
@@ -1865,12 +1870,35 @@ impl NativeEngine {
                     _ => return Err(ShimError::value(format!("invalid cycles.denoiser '{s}'"))),
                 }
             }
-            "use_denoising" | "denoising_use_gpu" | "use_auto_tile" | "use_osl"
+            "use_denoising"
+            | "denoising_use_gpu"
+            | "use_auto_tile"
+            | "use_adaptive_sampling"
+            | "use_osl"
             | "shading_system" => {
                 let b = value
                     .as_bool()
                     .ok_or_else(|| ShimError::value(format!("cycles.{key} expects boolean")))?;
                 json!(i64::from(b))
+            }
+            "adaptive_threshold" => {
+                let n = value
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| ShimError::value("cycles.adaptive_threshold expects number"))?;
+                if !(0.0..=1.0).contains(&n) {
+                    return Err(ShimError::range("cycles.adaptive_threshold"));
+                }
+                json!(n)
+            }
+            "adaptive_min_samples" => {
+                let n = value.as_i64().ok_or_else(|| {
+                    ShimError::value("cycles.adaptive_min_samples expects integer")
+                })?;
+                if !(0..=4096).contains(&n) {
+                    return Err(ShimError::range("cycles.adaptive_min_samples"));
+                }
+                json!(n)
             }
             "tile_size" => {
                 let n = value
@@ -1885,7 +1913,7 @@ impl NativeEngine {
                 Value::String(s) => match s.as_str() {
                     "SOBOL_BURLEY" => json!(0),
                     "TABULATED_SOBOL" => json!(1),
-                    "BLUE_NOISE" => json!(2),
+                    "BLUE_NOISE" | "AUTOMATIC" => json!(2),
                     _ => return Err(ShimError::value(format!("invalid sampling_pattern '{s}'"))),
                 },
                 Value::Number(_) => value,

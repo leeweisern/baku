@@ -619,25 +619,32 @@ fn id_collection_name(code: &str) -> &'static str {
 fn driver_var_type_name(ty: i64) -> &'static str {
     match ty {
         0 => "SINGLE_PROP",
-        1 => "TRANSFORMS",
-        2 => "ROTATION",
-        3 => "LOC_DIFF",
+        1 => "ROTATION_DIFF",
+        2 => "LOC_DIFF",
+        3 => "TRANSFORMS",
         4 => "CONTEXT_PROP",
         _ => "SINGLE_PROP",
     }
 }
 
 fn driver_target_id_type(idtype: i64) -> &'static str {
-    match idtype {
-        0 => "OBJECT",
-        1 => "MESH",
-        2 => "CAMERA",
-        3 => "LIGHT",
-        4 => "ARMATURE",
-        5 => "MATERIAL",
-        6 => "WORLD",
-        7 => "IMAGE",
-        8 => "SCENE",
+    match &(idtype as u16).to_le_bytes() {
+        b"ME" => "MESH",
+        b"CU" => "CURVE",
+        b"MB" => "META",
+        b"MA" => "MATERIAL",
+        b"TE" => "TEXTURE",
+        b"IM" => "IMAGE",
+        b"LT" => "LATTICE",
+        b"LA" => "LIGHT",
+        b"CA" => "CAMERA",
+        b"KE" => "KEY",
+        b"WO" => "WORLD",
+        b"SC" => "SCENE",
+        b"AR" => "ARMATURE",
+        b"AC" => "ACTION",
+        b"GR" => "COLLECTION",
+        b"NT" => "NODETREE",
         _ => "OBJECT",
     }
 }

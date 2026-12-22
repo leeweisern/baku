@@ -150,6 +150,8 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-blend",
+ "blake3",
+ "flate2",
  "glam",
  "image",
 ]
@@ -190,6 +192,7 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-cloth-gpu",
+ "ba-commands",
  "ba-core",
  "ba-edit",
  "ba-ext",
@@ -253,6 +256,7 @@ dependencies = [
  "ba-frames",
  "ba-hair-gpu",
  "ba-imaging",
+ "ba-native-script",
  "ba-protocol",
  "ba-remesh-gpu",
  "ba-rigid-gpu",
@@ -272,6 +276,10 @@ dependencies = [
  "manifold-rust",
  "memmap2",
  "meshopt-pure",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
  "png",
  "psychoscript",
  "psychoscript-std",

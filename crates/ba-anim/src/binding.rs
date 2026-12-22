@@ -138,9 +138,14 @@ pub(crate) fn parse_named<'a>(path: &'a str, head: &str) -> Result<Option<(Strin
     let Some(rest) = path.strip_prefix(head) else {
         return Ok(None);
     };
-    let Some(mut input) = rest.strip_prefix("[\"") else {
+    let Some(after_bracket) = rest.strip_prefix('[') else {
         return Ok(None);
     };
+    let mut head_chars = after_bracket.chars();
+    let Some(quote @ ('"' | '\'')) = head_chars.next() else {
+        return Ok(None);
+    };
+    let mut input = &after_bracket[quote.len_utf8()..];
     let mut name = String::new();
     loop {
         let mut chars = input.char_indices();
@@ -155,8 +160,8 @@ pub(crate) fn parse_named<'a>(path: &'a str, head: &str) -> Result<Option<(Strin
                 name.push(escaped);
                 input = &input[at + 1 + escaped.len_utf8()..];
             }
-            '"' => {
-                let after = &input[at + 1..];
+            c if c == quote => {
+                let after = &input[at + quote.len_utf8()..];
                 let Some(after) = after.strip_prefix(']') else {
                     bail!("missing closing bracket in RNA path {path:?}");
                 };
@@ -626,15 +631,20 @@ impl MaterialTarget for Material {
     }
 }
 
-enum SocketSelector {
+/// Socket selector parsed from a node-tree RNA path (`inputs[1]` or `inputs["Strength"]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketSelector {
+    /// Zero-based index into the node's input or output socket list.
     Index(usize),
+    /// Socket identifier or UI name.
     Name(String),
 }
 
 fn parse_socket_selector<'a>(input: &'a str, path: &str) -> Result<(SocketSelector, &'a str)> {
-    if let Some(rest) = input.strip_prefix('"') {
+    let mut first = input.chars();
+    if let Some(quote @ ('"' | '\'')) = first.next() {
         let mut name = String::new();
-        let mut remaining = rest;
+        let mut remaining = &input[quote.len_utf8()..];
         loop {
             let mut chars = remaining.char_indices();
             let Some((at, ch)) = chars.next() else {
@@ -648,8 +658,8 @@ fn parse_socket_selector<'a>(input: &'a str, path: &str) -> Result<(SocketSelect
                     name.push(escaped);
                     remaining = &remaining[at + 1 + escaped.len_utf8()..];
                 }
-                '"' => {
-                    let after = &remaining[at + 1..];
+                c if c == quote => {
+                    let after = &remaining[at + quote.len_utf8()..];
                     let Some(after) = after.strip_prefix(']') else {
                         bail!("missing closing socket bracket in RNA path {path:?}");
                     };
@@ -671,14 +681,43 @@ fn parse_socket_selector<'a>(input: &'a str, path: &str) -> Result<(SocketSelect
     Ok((SocketSelector::Index(index), &input[close + 1..]))
 }
 
-fn find_input_socket(node: &ba_blend::material::Node, selector: &SocketSelector) -> Option<usize> {
+fn find_socket(sockets: &[Socket], selector: &SocketSelector) -> Option<usize> {
     match selector {
-        SocketSelector::Index(index) => (*index < node.inputs.len()).then_some(*index),
-        SocketSelector::Name(name) => node
-            .inputs
+        SocketSelector::Index(index) => (*index < sockets.len()).then_some(*index),
+        SocketSelector::Name(name) => sockets
             .iter()
-            .position(|socket| socket.identifier == *name || socket.name == *name),
+            .position(|socket| socket.identifier == *name)
+            .or_else(|| sockets.iter().position(|socket| socket.name == *name)),
     }
+}
+
+/// Parse a node-tree socket `default_value` RNA path into `(node_name, is_output, selector)`.
+///
+/// Accepts both `nodes["Name"].inputs[0].default_value` and
+/// `nodes["Name"].outputs["Value"].default_value` (with optional `node_tree.` or
+/// `nodetree.` prefixes). Returns `Ok(None)` for non-socket paths.
+pub fn parse_node_socket_default_path(
+    path: &str,
+) -> Result<Option<(String, bool, SocketSelector)>> {
+    let path = strip_data_prefix(path);
+    let path = strip_datablock_prefix(path, &["node_tree.", "nodetree."]);
+    if !path.starts_with("nodes[") {
+        return Ok(None);
+    }
+    let (node_name, rest) = parse_named(path, "nodes")?
+        .ok_or_else(|| anyhow::anyhow!("invalid node RNA path {path:?}"))?;
+    let (is_output, rest) = if let Some(rest) = rest.strip_prefix(".inputs[") {
+        (false, rest)
+    } else if let Some(rest) = rest.strip_prefix(".outputs[") {
+        (true, rest)
+    } else {
+        return Ok(None);
+    };
+    let (selector, rest) = parse_socket_selector(rest, path)?;
+    if rest != ".default_value" {
+        return Ok(None);
+    }
+    Ok(Some((node_name, is_output, selector)))
 }
 
 fn set_socket_value(socket: &mut Socket, index: i32, value: f32) -> Result<bool> {
@@ -830,26 +869,20 @@ fn sync_typed_node(node: &mut ba_blend::material::Node, socket_index: usize) {
 }
 
 fn apply_socket_path(tree: &mut NodeTree, path: &str, index: i32, value: f32) -> Result<bool> {
-    let path = strip_datablock_prefix(path, &["node_tree.", "nodetree."]);
-    if !path.starts_with("nodes[") {
-        return Ok(false);
-    }
-    let (node_name, rest) = parse_named(path, "nodes")?
-        .ok_or_else(|| anyhow::anyhow!("invalid node RNA path {path:?}"))?;
-    let Some(rest) = rest.strip_prefix(".inputs[") else {
-        // Output sockets and node properties are not material inputs here.
+    let Some((node_name, is_output, selector)) = parse_node_socket_default_path(path)? else {
         return Ok(false);
     };
-    let (selector, rest) = parse_socket_selector(rest, path)?;
-    if rest != ".default_value" {
-        return Ok(false);
-    }
     let node = tree
         .nodes
         .iter_mut()
         .find(|node| node.name == node_name || node.label == node_name)
         .ok_or_else(|| anyhow::anyhow!("missing shader node {node_name:?}"))?;
-    let socket_index = find_input_socket(node, &selector)
+    if is_output {
+        let socket_index = find_socket(&node.outputs, &selector)
+            .ok_or_else(|| anyhow::anyhow!("missing output socket on shader node {node_name:?}"))?;
+        return set_socket_value(&mut node.outputs[socket_index], index, value);
+    }
+    let socket_index = find_socket(&node.inputs, &selector)
         .ok_or_else(|| anyhow::anyhow!("missing input socket on shader node {node_name:?}"))?;
     let changed = set_socket_value(&mut node.inputs[socket_index], index, value)?;
     if changed {

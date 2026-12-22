@@ -1598,20 +1598,89 @@ impl Drop for LiveRenderer {
     }
 }
 
+fn blend_has_animation(blend: &ba_blend::Blend<'_>) -> bool {
+    if blend.ids("AC").next().is_some() {
+        return true;
+    }
+    for code in [
+        "SC", "OB", "CA", "LA", "MA", "WO", "ME", "CU", "AR", "KE", "NT",
+    ] {
+        for id in blend.ids(code) {
+            if id.field("adt").is_some() && id.ptr("adt") != 0 {
+                return true;
+            }
+            if let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
+                && tree.field("adt").is_some()
+                && tree.ptr("adt") != 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Private stream of authoring snapshots for a warm Cycles worker.
 /// Each request advances the worker revision even for identical scenes.
 #[derive(Default)]
 pub struct StudioRenderer {
     current: Option<(SceneStore, LiveRenderer)>,
+    animated: Option<(crate::dom::NativeEngine, LiveConfig)>,
 }
 
 impl StudioRenderer {
     pub fn load(&mut self, blend: &Path, config: LiveConfig) -> Result<()> {
+        self.load_at(blend, None, config)
+    }
+
+    pub fn load_at(
+        &mut self,
+        blend: &Path,
+        first_frame: Option<i32>,
+        config: LiveConfig,
+    ) -> Result<()> {
+        self.animated = None;
         // Cap editor history in this private, single-reader stream.
         if self.current.as_ref().is_some_and(|(s, r)| {
             r.is_closed() || r.config() != &config || s.head().revision() >= 32
         }) {
             self.current = None;
+        }
+        let parsed = ba_blend::Blend::from_reader(std::fs::File::open(blend)?, usize::MAX)?;
+        let saved_frame = parsed
+            .ids("GLOB")
+            .next()
+            .and_then(|g| g.follow("curscene"))
+            .filter(|s| s.ty() == "Scene")
+            .or_else(|| parsed.ids("SC").next())
+            .map_or(1, |s| s.int("r.cfra") as i32);
+        let has_anim = blend_has_animation(&parsed);
+        drop(parsed);
+        if has_anim || first_frame.is_some_and(|f| f != saved_frame) {
+            let mut engine = crate::dom::NativeEngine::open(blend)?;
+            if let Some(f) = first_frame
+                && f != engine.frame()
+            {
+                engine.frame_set(f)?;
+            }
+            let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+            if let Some((store, _)) = &mut self.current {
+                let base = store.head().revision();
+                if store.publish(base, "blend.load", fresh).is_err() {
+                    self.current = None;
+                }
+            }
+            if self.current.is_none() {
+                let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+                let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+                store.publish(0, "blend.load", fresh)?;
+                let renderer = LiveRenderer::start(&store, config.clone())?;
+                self.current = Some((store, renderer));
+            }
+            if has_anim {
+                self.animated = Some((engine, config));
+            }
+            return Ok(());
         }
         if let Some((store, _)) = &mut self.current {
             // Import against this stream's revision, not a fresh revision
@@ -1627,16 +1696,41 @@ impl StudioRenderer {
     }
 
     pub fn next_frame(&mut self, advance: bool) -> Result<LiveFrame> {
-        let (store, renderer) = self.current.as_mut().context("missing render session")?;
+        self.next_frame_at(None, advance)
+    }
+
+    pub fn next_frame_at(&mut self, frame: Option<i32>, advance: bool) -> Result<LiveFrame> {
         if advance {
-            // Only static scenes are admitted. Pin the same resources for
-            // the next exposure without another SDNA read or geometry copy.
-            store.touch("render.sequence")?;
+            if let (Some((engine, config)), Some(target_frame)) = (&mut self.animated, frame) {
+                engine.frame_set(target_frame)?;
+                let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+                let rotate = match &self.current {
+                    Some((store, _)) => {
+                        let base = store.head().revision();
+                        store.publish(base, "render.sequence", fresh).is_err()
+                    }
+                    None => true,
+                };
+                if rotate {
+                    let fresh = crate::scene::rebuild(&engine.snapshot())?.build()?;
+                    let store = SceneStore::new(ba_scene_graph::Scene::default().build()?);
+                    store.publish(0, "render.sequence", fresh)?;
+                    let renderer = LiveRenderer::start(&store, config.clone())?;
+                    self.current = Some((store, renderer));
+                }
+            } else {
+                let (store, _) = self.current.as_mut().context("missing render session")?;
+                // Static scene: pin the same resources for the next exposure
+                // without another SDNA read or geometry copy.
+                store.touch("render.sequence")?;
+            }
         }
+        let (store, renderer) = self.current.as_mut().context("missing render session")?;
         let revision = store.head().revision();
         let result = renderer.recv_timeout(Duration::from_secs(3600));
         if result.is_err() {
             self.current = None;
+            self.animated = None;
         }
         let output = result?;
         if output.revision != revision {

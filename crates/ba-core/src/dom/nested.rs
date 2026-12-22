@@ -1737,8 +1737,16 @@ impl NativeEngine {
             };
             e.int(node, "flag", flag)?;
             int_if(e, node, "bNode", "ui_order", count)?;
-            e.int(node, "custom1", 0)?;
-            e.int(node, "custom2", 0)?;
+            let (c1, c2) = match idname.as_str() {
+                "ShaderNodeBsdfPrincipled" => (4, 6),
+                "ShaderNodeBsdfGlass" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfGlossy" => {
+                    (4, 0)
+                }
+                "ShaderNodeBsdfRefraction" => (2, 0),
+                _ => (0, 0),
+            };
+            e.int(node, "custom1", c1)?;
+            e.int(node, "custom2", c2)?;
             floats_if(e, node, "bNode", "location", &location)?;
             floats_if(e, node, "bNode", "locx", &[location[0]])?;
             floats_if(e, node, "bNode", "locy", &[location[1]])?;

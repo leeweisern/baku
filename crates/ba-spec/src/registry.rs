@@ -75,6 +75,17 @@ impl SpecRegistry {
                 | "scene.lint"
                 | "rigid.solve"
                 | "rigid.presets"
+                | "macro.save"
+                | "macro.record"
+                | "macro.list"
+                | "macro.show"
+                | "macro.rm"
+                | "macro.run"
+                | "mocap.import_bvh"
+                | "mocap.import_smpl"
+                | "mocap.apply_bmot"
+                | "mocap.export_bmot"
+                | "mocap.info"
         )
     }
 

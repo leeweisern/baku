@@ -665,6 +665,32 @@ fn write_target_bytes(
     Ok(())
 }
 
+fn write_target_int(
+    e: &mut Edit<'_>,
+    variable: Key,
+    target_index: usize,
+    field: &str,
+    value: i64,
+) -> Result<()> {
+    let (_, _, field_size) = target_field_span(e.file.dna(), field)?;
+    let endian = e.file.header().endian;
+    let bytes: Vec<u8> = match (field_size, endian) {
+        (1, _) => vec![value as u8],
+        (2, ba_blend::Endian::Little) => (value as i16).to_le_bytes().to_vec(),
+        (2, ba_blend::Endian::Big) => (value as i16).to_be_bytes().to_vec(),
+        (4, ba_blend::Endian::Little) => (value as i32).to_le_bytes().to_vec(),
+        (4, ba_blend::Endian::Big) => (value as i32).to_be_bytes().to_vec(),
+        (8, ba_blend::Endian::Little) => value.to_le_bytes().to_vec(),
+        (8, ba_blend::Endian::Big) => value.to_be_bytes().to_vec(),
+        _ => {
+            return Err(ShimError::invalid(
+                "unsupported driver target integer width",
+            ));
+        }
+    };
+    write_target_bytes(e, variable, target_index, field, &bytes)
+}
+
 fn ensure_anim_data(e: &mut Edit<'_>, target_key: Key) -> Result<Key> {
     let value = e.value(target_key)?;
     if value.field("adt").is_none() {
@@ -1378,9 +1404,7 @@ impl NativeEngine {
             "MIN" => 3,
             "MAX" => 4,
             _ => {
-                return Err(ShimError::value(format!(
-                    "unknown driver type {kind:?}"
-                )));
+                return Err(ShimError::value(format!("unknown driver type {kind:?}")));
             }
         };
         self.writable(curve)?;
@@ -1397,7 +1421,10 @@ impl NativeEngine {
             return Ok(true);
         }
         let names = Self::variable_names(channel);
-        Ok(driver_expression_is_simple(channel.string("expression"), &names))
+        Ok(driver_expression_is_simple(
+            channel.string("expression"),
+            &names,
+        ))
     }
 
     pub fn driver_variables(&self, curve: Handle) -> Result<Vec<Handle>> {
@@ -1417,9 +1444,9 @@ impl NativeEngine {
         }
         Ok(match var.int("type") {
             0 => "SINGLE_PROP",
-            1 => "TRANSFORMS",
-            2 => "ROTATION_DIFF",
-            3 => "LOC_DIFF",
+            1 => "ROTATION_DIFF",
+            2 => "LOC_DIFF",
+            3 => "TRANSFORMS",
             4 => "CONTEXT_PROP",
             _ => "SINGLE_PROP",
         })
@@ -1431,12 +1458,16 @@ impl NativeEngine {
             return Err(ShimError::invalid("expected a driver variable"));
         }
         Ok(match var.int("type") {
-            2 | 3 => 2,
+            1 | 2 => 2,
             _ => 1,
         })
     }
 
-    pub fn driver_target_id(&self, variable: Handle, target_index: usize) -> Result<Option<Handle>> {
+    pub fn driver_target_id(
+        &self,
+        variable: Handle,
+        target_index: usize,
+    ) -> Result<Option<Handle>> {
         if target_index >= DRIVER_TARGETS {
             return Err(ShimError::range("driver target index out of range"));
         }
@@ -1549,16 +1580,32 @@ impl NativeEngine {
         }
         self.writable(variable)?;
         let var_key = self.driver_variable_key(variable)?;
-        self.edit(move |e| e.int(var_key, "type", i64::from(kind)))
+        let num_targets = if matches!(kind, 1 | 2) { 2i64 } else { 1i64 };
+        self.edit(move |e| {
+            e.int(var_key, "type", i64::from(kind))?;
+            e.int(var_key, "num_targets", num_targets)?;
+            if num_targets == 2 {
+                let existing = e
+                    .value(var_key)?
+                    .field("targets")
+                    .and_then(|t| t.at(1))
+                    .map_or(0, |t| t.int("idtype"));
+                if existing == 0 {
+                    let default_idtype = i64::from(u16::from_le_bytes(*b"OB"));
+                    write_target_int(e, var_key, 1, "idtype", default_idtype)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Set a DriverVar's type from its bpy identifier.
     pub fn driver_set_variable_type_name(&mut self, variable: Handle, kind: &str) -> Result<()> {
         let value = match kind {
             "SINGLE_PROP" | "single_prop" => 0,
-            "TRANSFORMS" | "transforms" => 1,
-            "ROTATION_DIFF" | "ROTATION" | "rotation_diff" | "rotation" => 2,
-            "LOC_DIFF" | "loc_diff" => 3,
+            "ROTATION_DIFF" | "ROTATION" | "rotation_diff" | "rotation" => 1,
+            "LOC_DIFF" | "loc_diff" => 2,
+            "TRANSFORMS" | "transforms" => 3,
             "CONTEXT_PROP" | "context_prop" => 4,
             _ => {
                 return Err(ShimError::value(format!(
@@ -1567,6 +1614,341 @@ impl NativeEngine {
             }
         };
         self.driver_set_variable_type(variable, value)
+    }
+
+    pub fn driver_target_transform_type(
+        &self,
+        variable: Handle,
+        target_index: usize,
+    ) -> Result<&'static str> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let chan = var
+            .field("targets")
+            .and_then(|t| t.at(target_index))
+            .map_or(0, |t| t.int("transChan"));
+        const NAMES: [&str; 11] = [
+            "LOC_X",
+            "LOC_Y",
+            "LOC_Z",
+            "ROT_X",
+            "ROT_Y",
+            "ROT_Z",
+            "SCALE_X",
+            "SCALE_Y",
+            "SCALE_Z",
+            "SCALE_AVG",
+            "ROT_W",
+        ];
+        Ok(usize::try_from(chan)
+            .ok()
+            .and_then(|i| NAMES.get(i))
+            .copied()
+            .unwrap_or("LOC_X"))
+    }
+
+    pub fn driver_set_target_transform_type(
+        &mut self,
+        variable: Handle,
+        target_index: usize,
+        kind: &str,
+    ) -> Result<()> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let chan: i64 = match kind {
+            "LOC_X" => 0,
+            "LOC_Y" => 1,
+            "LOC_Z" => 2,
+            "ROT_X" => 3,
+            "ROT_Y" => 4,
+            "ROT_Z" => 5,
+            "SCALE_X" => 6,
+            "SCALE_Y" => 7,
+            "SCALE_Z" => 8,
+            "SCALE_AVG" => 9,
+            "ROT_W" => 10,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "unknown driver transform_type {kind:?}"
+                )));
+            }
+        };
+        self.writable(variable)?;
+        let var_key = self.driver_variable_key(variable)?;
+        self.edit(move |e| write_target_int(e, var_key, target_index, "transChan", chan))
+    }
+
+    pub fn driver_target_transform_space(
+        &self,
+        variable: Handle,
+        target_index: usize,
+    ) -> Result<&'static str> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let flag = var
+            .field("targets")
+            .and_then(|t| t.at(target_index))
+            .map_or(0, |t| t.int("flag"));
+        Ok(if flag & 4 == 0 {
+            "WORLD_SPACE"
+        } else if flag & 8 == 0 {
+            "TRANSFORM_SPACE"
+        } else {
+            "LOCAL_SPACE"
+        })
+    }
+
+    pub fn driver_set_target_transform_space(
+        &mut self,
+        variable: Handle,
+        target_index: usize,
+        space: &str,
+    ) -> Result<()> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let bits: i64 = match space {
+            "WORLD_SPACE" => 0,
+            "TRANSFORM_SPACE" => 4,
+            "LOCAL_SPACE" => 4 | 8,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "unknown driver transform_space {space:?}"
+                )));
+            }
+        };
+        self.writable(variable)?;
+        let var_key = self.driver_variable_key(variable)?;
+        self.edit(move |e| {
+            let old_flag = e
+                .value(var_key)?
+                .field("targets")
+                .and_then(|t| t.at(target_index))
+                .map_or(0, |t| t.int("flag"));
+            let new_flag = (old_flag & !(4 | 8)) | bits;
+            write_target_int(e, var_key, target_index, "flag", new_flag)
+        })
+    }
+
+    pub fn driver_target_rotation_mode(
+        &self,
+        variable: Handle,
+        target_index: usize,
+    ) -> Result<&'static str> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let mode = var
+            .field("targets")
+            .and_then(|t| t.at(target_index))
+            .map_or(0, |t| t.int("rotation_mode"));
+        const NAMES: [&str; 11] = [
+            "AUTO",
+            "XYZ",
+            "XZY",
+            "YXZ",
+            "YZX",
+            "ZXY",
+            "ZYX",
+            "QUATERNION",
+            "SWING_TWIST_X",
+            "SWING_TWIST_Y",
+            "SWING_TWIST_Z",
+        ];
+        Ok(usize::try_from(mode)
+            .ok()
+            .and_then(|i| NAMES.get(i))
+            .copied()
+            .unwrap_or("AUTO"))
+    }
+
+    pub fn driver_set_target_rotation_mode(
+        &mut self,
+        variable: Handle,
+        target_index: usize,
+        mode: &str,
+    ) -> Result<()> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let val: i64 = match mode {
+            "AUTO" => 0,
+            "XYZ" => 1,
+            "XZY" => 2,
+            "YXZ" => 3,
+            "YZX" => 4,
+            "ZXY" => 5,
+            "ZYX" => 6,
+            "QUATERNION" => 7,
+            "SWING_TWIST_X" => 8,
+            "SWING_TWIST_Y" => 9,
+            "SWING_TWIST_Z" => 10,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "unknown driver rotation_mode {mode:?}"
+                )));
+            }
+        };
+        self.writable(variable)?;
+        let var_key = self.driver_variable_key(variable)?;
+        self.edit(move |e| write_target_int(e, var_key, target_index, "rotation_mode", val))
+    }
+
+    pub fn driver_target_id_type(
+        &self,
+        variable: Handle,
+        target_index: usize,
+    ) -> Result<&'static str> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let code = var
+            .field("targets")
+            .and_then(|t| t.at(target_index))
+            .map_or(0, |t| t.int("idtype"));
+        Ok(match &(code as u16).to_le_bytes() {
+            b"ME" => "MESH",
+            b"CU" => "CURVE",
+            b"MB" => "META",
+            b"MA" => "MATERIAL",
+            b"TE" => "TEXTURE",
+            b"IM" => "IMAGE",
+            b"LT" => "LATTICE",
+            b"LA" => "LIGHT",
+            b"CA" => "CAMERA",
+            b"KE" => "KEY",
+            b"WO" => "WORLD",
+            b"SC" => "SCENE",
+            b"AR" => "ARMATURE",
+            b"AC" => "ACTION",
+            b"GR" => "COLLECTION",
+            b"NT" => "NODETREE",
+            b"VO" | b"VS" => "VOLUME",
+            b"CV" => "CURVES",
+            b"PT" => "POINTCLOUD",
+            b"VF" => "FONT",
+            b"TX" => "TEXT",
+            _ => "OBJECT",
+        })
+    }
+
+    pub fn driver_set_target_id_type(
+        &mut self,
+        variable: Handle,
+        target_index: usize,
+        id_type: &str,
+    ) -> Result<()> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let code: &[u8; 2] = match id_type {
+            "OBJECT" => b"OB",
+            "MESH" => b"ME",
+            "CURVE" => b"CU",
+            "META" => b"MB",
+            "MATERIAL" => b"MA",
+            "TEXTURE" => b"TE",
+            "IMAGE" => b"IM",
+            "LATTICE" => b"LT",
+            "LIGHT" => b"LA",
+            "CAMERA" => b"CA",
+            "KEY" => b"KE",
+            "WORLD" => b"WO",
+            "SCENE" => b"SC",
+            "ARMATURE" => b"AR",
+            "ACTION" => b"AC",
+            "COLLECTION" => b"GR",
+            "NODETREE" => b"NT",
+            "VOLUME" => b"VO",
+            "CURVES" => b"CV",
+            "POINTCLOUD" => b"PT",
+            "FONT" => b"VF",
+            "TEXT" => b"TX",
+            _ => {
+                return Err(ShimError::value(format!(
+                    "unknown driver id_type {id_type:?}"
+                )));
+            }
+        };
+        let wanted = i64::from(u16::from_le_bytes(*code));
+        self.writable(variable)?;
+        let var_key = self.driver_variable_key(variable)?;
+        self.edit(move |e| {
+            let current = e
+                .value(var_key)?
+                .field("targets")
+                .and_then(|t| t.at(target_index))
+                .map_or(0, |t| t.int("idtype"));
+            if current != wanted {
+                let null_ptr = pointer_bytes(e.file.header(), 0)?;
+                write_target_bytes(e, var_key, target_index, "id", &null_ptr)?;
+            }
+            write_target_int(e, var_key, target_index, "idtype", wanted)
+        })
+    }
+
+    pub fn driver_target_context_property(
+        &self,
+        variable: Handle,
+        target_index: usize,
+    ) -> Result<&'static str> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let var = self.value(variable)?;
+        if var.ty() != "DriverVar" {
+            return Err(ShimError::invalid("expected a driver variable"));
+        }
+        let prop = var
+            .field("targets")
+            .and_then(|t| t.at(target_index))
+            .map_or(0, |t| t.int("context_property"));
+        Ok(match prop {
+            1 => "ACTIVE_VIEW_LAYER",
+            _ => "ACTIVE_SCENE",
+        })
+    }
+
+    pub fn driver_set_target_context_property(
+        &mut self,
+        variable: Handle,
+        target_index: usize,
+        prop: &str,
+    ) -> Result<()> {
+        if target_index >= DRIVER_TARGETS {
+            return Err(ShimError::range("driver target index out of range"));
+        }
+        let val: i64 = match prop {
+            "ACTIVE_SCENE" => 0,
+            "ACTIVE_VIEW_LAYER" => 1,
+            _ => {
+                return Err(ShimError::value(format!(
+                    "unknown driver context_property {prop:?}"
+                )));
+            }
+        };
+        self.writable(variable)?;
+        let var_key = self.driver_variable_key(variable)?;
+        self.edit(move |e| write_target_int(e, var_key, target_index, "context_property", val))
     }
 
     /// Remove a DriverVar from its containing ChannelDriver and free its
@@ -2180,7 +2562,7 @@ mod tests {
         let variable = channel.list("variables").next().unwrap();
         assert_eq!(variable.string("name"), "u");
         assert_eq!(channel.string("expression"), "u * 2");
-        assert_eq!(variable.int("type"), 1);
+        assert_eq!(variable.int("type"), 3);
         let target = variable.field("targets").unwrap().at(0).unwrap();
         assert_eq!(target.ptr("id"), camera_old);
         assert_eq!(variable_string(target, "rna_path"), "rotation_euler");

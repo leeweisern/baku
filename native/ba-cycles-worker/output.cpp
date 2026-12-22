@@ -11,6 +11,7 @@ namespace OCIO = OCIO_NAMESPACE;
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -178,7 +179,23 @@ unsigned char to_uchar(float val)
       (val <= 0.0f) ? 0 : ((val > (1.0f - 0.5f / 255.0f)) ? 255 : ((255.0f * val) + 0.5f)));
 }
 
-void transform_row(const float *src, float *row, unsigned char *bytes, int width,
+float hash_iqint3_f(const uint32_t x, const uint32_t y)
+{
+  const uint32_t qx = 1103515245u * ((x >> 1u) ^ y);
+  const uint32_t qy = 1103515245u * ((y >> 1u) ^ x);
+  const uint32_t n = 1103515245u * (qx ^ (qy >> 3u));
+  return float(n) * (1.0f / float(0xffffffffu));
+}
+
+float dither_random_value(int x, int y)
+{
+  float v = hash_iqint3_f(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+  v = v * 2.0f - 1.0f;
+  const float s = (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f);
+  return s * (1.0f - std::sqrt(1.0f - std::fabs(v)));
+}
+
+void transform_row(const float *src, float *row, unsigned char *bytes, int width, int blender_y,
                    const OCIO::ConstCPUProcessorRcPtr &cpu, const ba::Display &display)
 {
   const size_t count = static_cast<size_t>(width) * 4u;
@@ -210,15 +227,19 @@ void transform_row(const float *src, float *row, unsigned char *bytes, int width
       row[i + 2] *= alpha;
     }
 
+    const float d = (display.dither != 0.0f)
+                        ? (dither_random_value(static_cast<int>(i >> 2), blender_y) * 0.0033f *
+                           display.dither)
+                        : 0.0f;
     if (alpha == 0.0f || alpha == 1.0f) {
-      bytes[i + 0] = to_uchar(row[i + 0]);
-      bytes[i + 1] = to_uchar(row[i + 1]);
-      bytes[i + 2] = to_uchar(row[i + 2]);
+      bytes[i + 0] = to_uchar(row[i + 0] + d);
+      bytes[i + 1] = to_uchar(row[i + 1] + d);
+      bytes[i + 2] = to_uchar(row[i + 2] + d);
     } else {
       const float inv = 1.0f / alpha;
-      bytes[i + 0] = to_uchar(row[i + 0] * inv);
-      bytes[i + 1] = to_uchar(row[i + 1] * inv);
-      bytes[i + 2] = to_uchar(row[i + 2] * inv);
+      bytes[i + 0] = to_uchar(row[i + 0] * inv + d);
+      bytes[i + 1] = to_uchar(row[i + 1] * inv + d);
+      bytes[i + 2] = to_uchar(row[i + 2] * inv + d);
     }
     bytes[i + 3] = to_uchar(alpha);
   }
@@ -315,9 +336,10 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
     auto process = [&](const tbb::blocked_range<int> &range) {
       std::vector<float> row(row_bytes);
       for (int y = range.begin(); y < range.end(); ++y) {
-        const float *src = rgba.data() + size_t(height - 1 - y) * row_bytes;
+        const int blender_y = height - 1 - y;
+        const float *src = rgba.data() + size_t(blender_y) * row_bytes;
         transform_row(src, row.data(), pixels.data() + size_t(y - start) * row_bytes,
-                      width, cpu, display);
+                      width, blender_y, cpu, display);
       }
     };
     const tbb::blocked_range<int> rows(start, end, 16);
@@ -391,13 +413,15 @@ void convert_frame(const std::vector<float> &rgba, int width, int height, const 
 
   auto process_rows = [&](int begin, int end, std::vector<float> &row) {
     for (int y = begin; y < end; ++y) {
-      const float *src = rgba.data() + size_t(height - 1 - y) * row_values;
+      const int blender_y = height - 1 - y;
+      const float *src = rgba.data() + size_t(blender_y) * row_values;
       if (!std::all_of(src, src + row_values, [](float v) { return std::isfinite(v); })) {
         throw std::runtime_error("nonfinite scene-linear pass");
       }
       float *dst_linear = linear + size_t(y) * row_values;
       std::copy(src, src + row_values, dst_linear);
-      transform_row(src, row.data(), pixels + size_t(y) * row_values, width, cpu, display);
+      transform_row(src, row.data(), pixels + size_t(y) * row_values, width, blender_y, cpu,
+                    display);
     }
   };
 

@@ -204,6 +204,10 @@ const __timeline_owner = (kind, owner) => {
         const m = D.materials.get(owner);
         return m ? m.node_tree : null;
     }
+    if (kind === "WORLD") {
+        const w = D.worlds.get(owner);
+        return w ? w.node_tree : null;
+    }
     if (kind === "CAMERA") return D.cameras.get(owner);
     if (kind === "LIGHT") return D.lights.get(owner);
     return D.objects.get(owner);
@@ -248,7 +252,7 @@ const __timeline_eval = (curve, frame) => {
 
 function keyframe(kind, owner, target, args, prefix = "") {
     kind = String(kind || "OBJECT").toUpperCase();
-    if (!["OBJECT", "CAMERA", "LIGHT", "SHADER"].includes(kind))
+    if (!["OBJECT", "CAMERA", "LIGHT", "SHADER", "WORLD"].includes(kind))
         return call("unsupported", {path: "keyframe_insert " + kind});
     const a = Array.isArray(args) ? args : (args === undefined ? [] : [args]);
     let data_path = "";

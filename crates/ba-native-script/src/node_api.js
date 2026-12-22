@@ -87,13 +87,33 @@ function nodeTree(owner,raw,world=false){
                 get node(){return nodeView(node);},
                 get is_output(){return output;},
                 get is_linked(){return raw.links.some(l=>output?l.from===node.id && l.out_index===index:l.to===node.id && l.input_index===index);},
-                get default_value(){return record.value;},
+                get default_value(){
+                    if(output && (node.type==="ShaderNodeValue" || node.type==="ShaderNodeRGB")){
+                        const dv=node.props.default_value;
+                        return Array.isArray(dv)?dv.slice():dv;
+                    }
+                    return record.value;
+                },
                 set default_value(x){
-                    if(output)return unsupported(path+".outputs.default_value");
+                    if(output){
+                        if(node.type==="ShaderNodeValue"){
+                            node.props.default_value=Number(x);
+                            record.value=node.props.default_value;
+                            changed();
+                            return;
+                        }
+                        if(node.type==="ShaderNodeRGB"){
+                            node.props.default_value=Array.from(x,Number);
+                            record.value=node.props.default_value.slice();
+                            changed();
+                            return;
+                        }
+                        return unsupported(path+".outputs.default_value");
+                    }
                     record.value=typeof x==="object" ? Array.from(x) : x;
                     changed();
                 },
-                keyframe_insert:(...args)=>keyframe("SHADER",owner,v,args,"nodes["+JSON.stringify(node.name)+"].inputs["+index+"].")
+                keyframe_insert:(...args)=>keyframe(world?"WORLD":"SHADER",owner,v,args,"nodes["+JSON.stringify(node.name)+"]."+(output?"outputs":"inputs")+"["+index+"].")
             });
             sockets.set(record,v);
             return v;
@@ -167,7 +187,7 @@ function nodeTree(owner,raw,world=false){
         const out=add(world?"ShaderNodeOutputWorld":"ShaderNodeOutputMaterial");
         connect(b.outputs[0],out.inputs[0]);
     }
-    return group(path,{
+    const treeApi=group(path,{
         nodes:list(path+".nodes",()=>raw.nodes,nodeView,{
             new:add,clear:()=>{raw.nodes=[];raw.links=[];changed();},
             remove:v=>{
@@ -180,6 +200,8 @@ function nodeTree(owner,raw,world=false){
         links:list(path+".links",()=>raw.links,linkView,{
             new:connect,clear:()=>{raw.links=[];changed();},
             remove:v=>{raw.links=raw.links.filter(l=>linkView(l)!==v);changed();}
-        })
+        }),
+        keyframe_insert:(...args)=>keyframe(world?"WORLD":"SHADER",owner,treeApi,args)
     });
+    return treeApi;
 }

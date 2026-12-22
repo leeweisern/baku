@@ -43,6 +43,7 @@ impl Window {
 enum Binding {
     Pending(Hash),
     Paired(EndpointId),
+    Rejected(&'static str),
 }
 
 struct Grant {
@@ -55,13 +56,21 @@ struct Grant {
 impl Grant {
     fn peer(&self) -> Option<EndpointId> {
         match self.binding {
-            Binding::Pending(_) => None,
+            Binding::Pending(_) | Binding::Rejected(_) => None,
             Binding::Paired(peer) => Some(peer),
+        }
+    }
+
+    fn rejected(&self) -> Option<&'static str> {
+        match self.binding {
+            Binding::Rejected(reason) => Some(reason),
+            Binding::Pending(_) | Binding::Paired(_) => None,
         }
     }
 
     fn live(&self, home: &Home) -> bool {
         let limit = match self.binding {
+            Binding::Rejected(_) => return false,
             Binding::Pending(_) => invite::TTL_SECS,
             Binding::Paired(_) => self.window.lifetime,
         };
@@ -169,10 +178,22 @@ impl Pool {
     /// observation must not resurrect a revoked grant, and a lost lane must
     /// stop contributing to both figures before its liability is settled.
     /// Accounting and headroom still use the full ledger in Costs.
+    pub(super) fn reject(&mut self, id: Id, reason: &'static str) {
+        if let Some(grant) = self.grants.get_mut(&id) {
+            if let Some(peer) = grant.peer() {
+                self.permits.retain(|_, p| !p.members.contains(peer, id));
+            }
+            grant.binding = Binding::Rejected(reason);
+        }
+    }
+
     pub(super) fn active_rates(&self, s: &State, costs: &super::telemetry::Costs) -> (u32, u64) {
         let mut pods = 0u32;
         let mut hourly = 0u64;
         for (id, grant) in &self.grants {
+            if grant.rejected().is_some() {
+                continue;
+            }
             let Some(pod) = costs.pods.get(&hex::encode(id)) else {
                 continue;
             };
@@ -198,6 +219,10 @@ impl Pool {
 }
 
 impl State {
+    pub(crate) fn reject_cloud_grant(&mut self, id: Id, reason: &'static str) {
+        self.cloud.reject(id, reason);
+    }
+
     pub(super) fn revoke_cloud(&mut self, value: &str) -> bool {
         let Some(id) = identifier(value) else {
             return false;
@@ -253,6 +278,15 @@ impl Home {
                 && (self.0.document)(name, document),
             "cloud invitation unavailable"
         );
+        if s.cloud.grants.len() >= MAX_PEERS
+            && let Some(evict) = s
+                .cloud
+                .grants
+                .iter()
+                .find_map(|(&id, g)| g.rejected().map(|_| id))
+        {
+            s.cloud.grants.remove(&evict);
+        }
         ensure!(s.cloud.grants.len() < MAX_PEERS, "cloud pool full");
         let start = self.now();
         let ticket = invite::cloud::issue(&s.trust.key(), addr, name, document, lifetime_s)?;
@@ -304,6 +338,15 @@ impl Home {
         }
     }
 
+    /// Terminal rejection reason recorded for a disposable cloud invitation
+    /// (for example `"abi_mismatch"` when an incompatible worker image paired).
+    pub fn invite_rejection(&self, id: &str) -> Option<&'static str> {
+        let s = self.lock();
+        identifier(id)
+            .and_then(|id| s.cloud.grants.get(&id))
+            .and_then(Grant::rejected)
+    }
+
     /// Called by the broker timer. Per-handoff checks do not rely on the
     /// timer firing promptly: the windows and document are checked there too.
     pub fn expire_invites(&self) {
@@ -315,7 +358,12 @@ impl Home {
             .cloud
             .grants
             .iter()
-            .filter_map(|(&id, g)| (!g.live(self)).then_some(id))
+            .filter_map(|(&id, g)| {
+                let keep_rejection = g.rejected().is_some()
+                    && g.window.live(self.now(), invite::TTL_SECS)
+                    && (self.0.document)(&g.name, g.document);
+                (!g.live(self) && !keep_rejection).then_some(id)
+            })
             .collect();
         if !expired.is_empty() {
             for id in expired {
@@ -328,10 +376,9 @@ impl Home {
     pub(crate) fn can_handshake(&self, s: &State, peer: EndpointId) -> bool {
         s.trust.admitted(peer)
             || s.trust.pending(peer)
-            || s.cloud
-                .grants
-                .values()
-                .any(|g| g.peer().is_none_or(|id| id == peer) && g.live(self))
+            || s.cloud.grants.values().any(|g| {
+                (matches!(g.binding, Binding::Pending(_)) || g.peer() == Some(peer)) && g.live(self)
+            })
     }
 
     /// Dispatch by invitation ID, never by retrying another form of auth

@@ -494,8 +494,13 @@ function __driver_var_members(p) {
     for (let i = 0; i < n; i++) {
       const t = {};
       __member(t, "id", function () { return __wrap(__host.drvtgtid(vh, i)); }, function (v) { __host.drvtgtid(vh, i, v === null ? null : v === undefined ? undefined : v.__h); });
+      __member(t, "id_type", function () { return __host.drvtgtprop(vh, i, "id_type"); }, function (v) { __host.drvtgtprop(vh, i, "id_type", String(v)); });
       __member(t, "data_path", function () { return __host.drvtgtpath(vh, i); }, function (v) { __host.drvtgtpath(vh, i, String(v)); });
       __member(t, "bone_target", function () { return __host.drvtgtbone(vh, i); }, function (v) { __host.drvtgtbone(vh, i, String(v)); });
+      __member(t, "transform_type", function () { return __host.drvtgtprop(vh, i, "transform_type"); }, function (v) { __host.drvtgtprop(vh, i, "transform_type", String(v)); });
+      __member(t, "transform_space", function () { return __host.drvtgtprop(vh, i, "transform_space"); }, function (v) { __host.drvtgtprop(vh, i, "transform_space", String(v)); });
+      __member(t, "rotation_mode", function () { return __host.drvtgtprop(vh, i, "rotation_mode"); }, function (v) { __host.drvtgtprop(vh, i, "rotation_mode", String(v)); });
+      __member(t, "context_property", function () { return __host.drvtgtprop(vh, i, "context_property"); }, function (v) { __host.drvtgtprop(vh, i, "context_property", String(v)); });
       list.push(t);
     }
     return list;

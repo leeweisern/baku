@@ -214,13 +214,190 @@ index 262e84dc..ae0e8121 100644
 -  for (size_t step = 0; step < num_motion_steps; ++step) {
 +  for (size_t step = 0; !external && step < num_motion_steps; ++step) {
      const packed_float3 *step_points = attr_P->data_at_time_step<packed_float3>(step,
+diff --git a/intern/cycles/device/metal/device_impl.h b/intern/cycles/device/metal/device_impl.h
+index b5b54a05..b8b94ccb 100644
+--- a/intern/cycles/device/metal/device_impl.h
++++ b/intern/cycles/device/metal/device_impl.h
+@@ -107,6 +107,8 @@ class MetalDevice : public Device {
+   static thread_mutex existing_devices_mutex;
+   static std::map<int, MetalDevice *> active_device_ids;
+ 
++  int ensure_device_id();
++
+   static bool is_device_cancelled(const int device_id);
+ 
+   static MetalDevice *get_device_by_ID(const int device_idID,
+@@ -159,7 +161,9 @@ class MetalDevice : public Device {
+ 
+   void optimize_for_scene(Scene *scene) override;
+ 
+-  static void compile_and_load(const int device_id, MetalPipelineType pso_type);
++  static void compile_and_load(const int device_id,
++                               id<MTLDevice> mtl_device,
++                               MetalPipelineType pso_type);
+ 
+   /* ------------------------------------------------------------------ */
+   /* low-level memory management */
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 5ca84622..44a12f34 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -41,6 +41,17 @@
+   return nullptr;
+ }
+ 
++int MetalDevice::ensure_device_id()
++{
++  thread_scoped_lock lock(existing_devices_mutex);
++  if (!device_id) {
++    static int existing_devices_counter = 1;
++    device_id = existing_devices_counter++;
++    active_device_ids[device_id] = this;
++  }
++  return device_id;
++}
++
+ bool MetalDevice::is_device_cancelled(const int ID)
+ {
+   thread_scoped_lock lock(existing_devices_mutex);
+@@ -70,14 +81,9 @@
+     : Device(info, stats, profiler, headless), image_info(this, "image_info", MEM_GLOBAL)
+ {
+   @autoreleasepool {
+-    {
+-      /* Assign an ID for this device which we can use to query whether async shader compilation
+-       * requests are still relevant. */
+-      thread_scoped_lock lock(existing_devices_mutex);
+-      static int existing_devices_counter = 1;
+-      device_id = existing_devices_counter++;
+-      active_device_ids[device_id] = this;
+-    }
++    /* Assign an ID for this device which we can use to query whether async shader compilation
++     * requests are still relevant. */
++    ensure_device_id();
+ 
+     mtlDevId = info.num;
+ 
+@@ -456,14 +462,17 @@
+      */
+     motion_blur = motion_blur || (kernel_features & KERNEL_FEATURE_OBJECT_MOTION);
+ 
++    int this_device_id = ensure_device_id();
++
+     /* Only request generic kernels if they aren't cached in memory. */
+     refresh_source_and_kernels_md5(PSO_GENERIC);
+     if (MetalDeviceKernels::should_load_kernels(this, PSO_GENERIC)) {
+       /* If needed, load them asynchronously in order to responsively message progress to the user.
+        */
+-      int this_device_id = this->device_id;
++      id<MTLDevice> this_mtl_device = this->mtlDevice;
++      MetalDeviceKernels::begin_library_compile(this_mtl_device);
+       auto compile_kernels_fn = ^() {
+-        compile_and_load(this_device_id, PSO_GENERIC);
++        compile_and_load(this_device_id, this_mtl_device, PSO_GENERIC);
+       };
+ 
+       dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+@@ -518,9 +527,29 @@
+   kernels_md5[pso_type] = md5.get_hex();
+ }
+ 
+-void MetalDevice::compile_and_load(const int device_id, MetalPipelineType pso_type)
++void MetalDevice::compile_and_load(const int device_id,
++                                   id<MTLDevice> mtl_device,
++                                   MetalPipelineType pso_type)
+ {
+   @autoreleasepool {
++    /* Keep pending_library_compiles > 0 across MSL->AIR compilation until load() has incremented
++     * per-kernel pending_requests (or until any early return / failure exits). */
++    struct LibraryCompileGuard {
++      id<MTLDevice> device;
++      bool active = true;
++      void finish()
++      {
++        if (active) {
++          active = false;
++          MetalDeviceKernels::end_library_compile(device);
++        }
++      }
++      ~LibraryCompileGuard()
++      {
++        finish();
++      }
++    } compile_guard{mtl_device};
++
+     /* Thread-safe front-end compilation. Typically the MSL->AIR compilation can take a few
+      * seconds, so we avoid blocking device tear-down if the user cancels a render immediately. */
+ 
+@@ -621,6 +650,7 @@
+         }
+       }
+     }
++    compile_guard.finish();
+ 
+     if (starttime && blocking_pso_build) {
+       MetalDeviceKernels::wait_for_all();
+@@ -896,7 +926,7 @@
+   }
+ 
+   int num_loaded = MetalDeviceKernels::get_loaded_kernel_count(this, PSO_GENERIC);
+-  if (num_loaded < DEVICE_KERNEL_NUM) {
++  if (num_loaded < DEVICE_KERNEL_NUM && MetalDeviceKernels::has_pending_work(this)) {
+     status = string_printf("%d / %d render kernels loaded (may take a few minutes the first time)",
+                            num_loaded,
+                            DEVICE_KERNEL_NUM);
+@@ -954,12 +984,22 @@
+     specialization_level = (MetalPipelineType)min(specialization_level, PSO_SPECIALIZED_INTERSECT);
+   }
+ 
++  if (specialization_level <= PSO_GENERIC) {
++    return;
++  }
++
+   /* For responsive rendering, specialize the kernels in the background, and only if there isn't an
+    * existing "optimize_for_scene" request in flight. */
+-  int this_device_id = this->device_id;
++  int this_device_id = ensure_device_id();
++  id<MTLDevice> this_mtl_device = this->mtlDevice;
++  auto begin_compiles_fn = [&]() {
++    for (int level = 1; level <= int(specialization_level); level++) {
++      MetalDeviceKernels::begin_library_compile(this_mtl_device);
++    }
++  };
+   auto specialize_kernels_fn = ^() {
+     for (int level = 1; level <= int(specialization_level); level++) {
+-      compile_and_load(this_device_id, MetalPipelineType(level));
++      compile_and_load(this_device_id, this_mtl_device, MetalPipelineType(level));
+     }
+   };
+ 
+@@ -978,6 +1018,7 @@
+ 
+   if (specialize_in_background) {
+     if (MetalDeviceKernels::num_incomplete_specialization_requests() == 0) {
++      begin_compiles_fn();
+       dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                      specialize_kernels_fn);
+     }
+@@ -986,6 +1027,7 @@
+     }
+   }
+   else {
++    begin_compiles_fn();
+     specialize_kernels_fn();
+   }
+ }
 diff --git a/intern/cycles/device/metal/kernel.h b/intern/cycles/device/metal/kernel.h
-index 5812c771..a84763fe 100644
+index 5812c771..2a7be24f 100644
 --- a/intern/cycles/device/metal/kernel.h
 +++ b/intern/cycles/device/metal/kernel.h
-@@ -120,7 +120,7 @@ int num_incomplete_specialization_requests();
+@@ -119,8 +119,11 @@ namespace MetalDeviceKernels {
+ int num_incomplete_specialization_requests();
  int get_loaded_kernel_count(const MetalDevice *device, MetalPipelineType pso_type);
  bool should_load_kernels(const MetalDevice *device, MetalPipelineType pso_type);
++void begin_library_compile(id<MTLDevice> mtl_device);
++void end_library_compile(id<MTLDevice> mtl_device);
++bool has_pending_work(const MetalDevice *device);
  bool load(MetalDevice *device, MetalPipelineType pso_type);
 -const MetalKernelPipeline *get_best_pipeline(const MetalDevice *device, DeviceKernel kernel);
 +const MetalKernelPipeline *get_best_pipeline(MetalDevice *device, DeviceKernel kernel);
@@ -228,10 +405,10 @@ index 5812c771..a84763fe 100644
  bool is_benchmark_warmup();
  
 diff --git a/intern/cycles/device/metal/kernel.mm b/intern/cycles/device/metal/kernel.mm
-index 9ae58d2b..b88d7f62 100644
+index 9ae58d2b..d2ecfd9a 100644
 --- a/intern/cycles/device/metal/kernel.mm
 +++ b/intern/cycles/device/metal/kernel.mm
-@@ -100,7 +100,7 @@ struct ShaderCache {
+@@ -100,7 +100,7 @@
    ~ShaderCache();
  
    /* Get the fastest available pipeline for the specified kernel. */
@@ -240,25 +417,104 @@ index 9ae58d2b..b88d7f62 100644
  
    /* Non-blocking request for a kernel, optionally specialized to the scene being rendered by
     * device. */
-@@ -133,6 +133,9 @@ struct ShaderCache {
+@@ -133,6 +133,12 @@ bool should_load_kernel(DeviceKernel device_kernel,
    std::deque<unique_ptr<MetalKernelPipeline>> request_queue;
    std::vector<std::thread> compile_threads;
    std::atomic_int incomplete_requests = 0;
++  /* Async MTLLibrary builds dispatched to GCD that have not yet finished queueing per-kernel PSO
++   * requests via load_kernel(). */
++  std::atomic_int pending_library_compiles = 0;
 +  /* Requests queued or compiling, per kernel: a kernel with none and no loaded pipeline is never
 +   * going to arrive. */
 +  std::atomic_int pending_requests[DEVICE_KERNEL_NUM] = {};
    std::atomic_int incomplete_specialization_requests = 0;
  };
  
-@@ -236,6 +239,7 @@ void ShaderCache::compile_thread_func()
-       collection.push_back(std::move(pipeline));
+@@ -143,22 +149,21 @@ bool should_load_kernel(DeviceKernel device_kernel,
+ int g_shaderCacheCount = 0;
+ DeviceShaderCache g_shaderCache[MAX_POSSIBLE_GPUS_ON_SYSTEM];
+ 
++static thread_mutex g_shaderCacheCountMutex;
++
+ /* Next UID for associating a MetalDispatchPipeline with an originating MetalKernelPipeline. */
+ static std::atomic_int g_next_pipeline_id = 0;
+ 
+ ShaderCache *get_shader_cache(id<MTLDevice> mtlDevice)
+ {
++  thread_scoped_lock lock(g_shaderCacheCountMutex);
+   for (int i = 0; i < g_shaderCacheCount; i++) {
+     if (g_shaderCache[i].first == mtlDevice) {
+       return g_shaderCache[i].second.get();
+     }
+   }
+ 
+-  static thread_mutex g_shaderCacheCountMutex;
+-  g_shaderCacheCountMutex.lock();
+   int index = g_shaderCacheCount++;
+-  g_shaderCacheCountMutex.unlock();
+-
+   assert(index < MAX_POSSIBLE_GPUS_ON_SYSTEM);
+   g_shaderCache[index].first = mtlDevice;
+   g_shaderCache[index].second = make_unique<ShaderCache>(mtlDevice);
+@@ -216,26 +221,29 @@ bool should_load_kernel(DeviceKernel device_kernel,
+       /* Do the actual compilation. */
+       pipeline->compile();
+ 
+-      thread_scoped_lock lock(cache_mutex);
+-      auto &collection = pipelines[device_kernel];
+-
+-      /* Cache up to 3 kernel variants with the same pso_type in memory, purging oldest first. */
+-      int max_entries_of_same_pso_type = 3;
+-      for (int i = (int)collection.size() - 1; i >= 0; i--) {
+-        if (collection[i]->pso_type == pso_type) {
+-          max_entries_of_same_pso_type -= 1;
+-          if (max_entries_of_same_pso_type == 0) {
+-            metal_printf("Purging oldest %s:%s kernel from ShaderCache",
+-                         kernel_type_as_string(pso_type),
+-                         device_kernel_as_string(device_kernel));
+-            collection.erase(collection.begin() + i);
+-            break;
++      if (pipeline->loaded) {
++        thread_scoped_lock lock(cache_mutex);
++        auto &collection = pipelines[device_kernel];
++
++        /* Cache up to 3 kernel variants with the same pso_type in memory, purging oldest first. */
++        int max_entries_of_same_pso_type = 3;
++        for (int i = (int)collection.size() - 1; i >= 0; i--) {
++          if (collection[i]->pso_type == pso_type) {
++            max_entries_of_same_pso_type -= 1;
++            if (max_entries_of_same_pso_type == 0) {
++              metal_printf("Purging oldest %s:%s kernel from ShaderCache",
++                           kernel_type_as_string(pso_type),
++                           device_kernel_as_string(device_kernel));
++              collection.erase(collection.begin() + i);
++              break;
++            }
+           }
+         }
++        collection.push_back(std::move(pipeline));
+       }
+-      collection.push_back(std::move(pipeline));
      }
      incomplete_requests--;
 +    pending_requests[device_kernel]--;
      if (pso_type != PSO_GENERIC) {
        incomplete_specialization_requests--;
      }
-@@ -330,6 +334,7 @@ void ShaderCache::load_kernel(DeviceKernel device_kernel,
+@@ -286,10 +294,10 @@ bool should_load_kernel(DeviceKernel device_kernel,
+   }
+ 
+   {
+-    /* check whether the kernel has already been requested / cached */
++    /* check whether the kernel has already been loaded / cached */
+     thread_scoped_lock lock(cache_mutex);
+     for (auto &pipeline : pipelines[device_kernel]) {
+-      if (pipeline->kernels_md5 == device->kernels_md5[pso_type]) {
++      if (pipeline->loaded && pipeline->kernels_md5 == device->kernels_md5[pso_type]) {
+         return false;
+       }
+     }
+@@ -330,6 +338,7 @@ bool should_load_kernel(DeviceKernel device_kernel,
    }
  
    incomplete_requests++;
@@ -266,7 +522,7 @@ index 9ae58d2b..b88d7f62 100644
    if (pso_type != PSO_GENERIC) {
      incomplete_specialization_requests++;
    }
-@@ -364,13 +369,16 @@ void ShaderCache::load_kernel(DeviceKernel device_kernel,
+@@ -364,13 +373,17 @@ bool should_load_kernel(DeviceKernel device_kernel,
    cond_var.notify_one();
  }
  
@@ -279,12 +535,13 @@ index 9ae58d2b..b88d7f62 100644
 +    bool pending = false;
      {
        thread_scoped_lock lock(cache_mutex);
-+      /* Read before the search: a request that completes in between is then found by it. */
-+      pending = pending_requests[kernel] > 0;
++      /* Read before the search: a library compile or request that completes in between has either
++       * queued its per-kernel request or already stored the pipeline found below. */
++      pending = pending_library_compiles > 0 || pending_requests[kernel] > 0;
        for (auto &candidate : pipelines[kernel]) {
          if (candidate->loaded &&
              candidate->kernels_md5 == device->kernels_md5[candidate->pso_type])
-@@ -393,6 +401,14 @@ MetalKernelPipeline *ShaderCache::get_best_pipeline(DeviceKernel kernel, const M
+@@ -393,6 +406,14 @@ bool should_load_kernel(DeviceKernel device_kernel,
        return best_match;
      }
  
@@ -299,15 +556,49 @@ index 9ae58d2b..b88d7f62 100644
      /* Spin until a matching kernel is loaded, or we're shutting down. */
      std::this_thread::sleep_for(std::chrono::milliseconds(100));
    }
-@@ -904,7 +920,7 @@ bool MetalDeviceKernels::should_load_kernels(const MetalDevice *device, MetalPip
+@@ -904,7 +925,29 @@ bool should_load_kernel(DeviceKernel device_kernel,
    return get_loaded_kernel_count(device, pso_type) != DEVICE_KERNEL_NUM;
  }
  
 -const MetalKernelPipeline *MetalDeviceKernels::get_best_pipeline(const MetalDevice *device,
++void MetalDeviceKernels::begin_library_compile(id<MTLDevice> mtl_device)
++{
++  get_shader_cache(mtl_device)->pending_library_compiles++;
++}
++
++void MetalDeviceKernels::end_library_compile(id<MTLDevice> mtl_device)
++{
++  thread_scoped_lock lock(g_shaderCacheCountMutex);
++  for (int i = 0; i < g_shaderCacheCount; i++) {
++    if (g_shaderCache[i].first == mtl_device && g_shaderCache[i].second) {
++      g_shaderCache[i].second->pending_library_compiles--;
++      return;
++    }
++  }
++}
++
++bool MetalDeviceKernels::has_pending_work(const MetalDevice *device)
++{
++  auto *shader_cache = get_shader_cache(device->mtlDevice);
++  return shader_cache->pending_library_compiles > 0 || shader_cache->incomplete_requests > 0;
++}
++
 +const MetalKernelPipeline *MetalDeviceKernels::get_best_pipeline(MetalDevice *device,
                                                                   DeviceKernel kernel)
  {
    return get_shader_cache(device->mtlDevice)->get_best_pipeline(kernel, device);
+@@ -925,9 +968,11 @@ bool should_load_kernel(DeviceKernel device_kernel,
+ 
+ void MetalDeviceKernels::static_deinitialize()
+ {
++  thread_scoped_lock lock(g_shaderCacheCountMutex);
+   for (int i = 0; i < g_shaderCacheCount; i++) {
+     g_shaderCache[i] = DeviceShaderCache();
+   }
++  g_shaderCacheCount = 0;
+ }
+ 
+ CCL_NAMESPACE_END
 diff --git a/intern/cycles/device/ba_external.h b/intern/cycles/device/ba_external.h
 new file mode 100644
 index 00000000..c4eff86c

@@ -143,7 +143,7 @@ impl Renderer {
             );
         }
         let dir = Path::new(p["out_dir"].as_str().unwrap_or("."));
-        self.studio.load(blend, config)?;
+        self.studio.load_at(blend, Some(first), config)?;
         let mut frames = Vec::new();
         let mut blank_frames = Vec::new();
         let mut timings = Vec::new();
@@ -159,7 +159,7 @@ impl Renderer {
                 );
                 path
             };
-            let image = self.studio.next_frame(frame != first)?;
+            let image = self.studio.next_frame_at(Some(frame), frame != first)?;
             ensure!(
                 (image.width, image.height, image.samples_done) == (w, h, samples),
                 "incorrect frame dimensions or sample count"

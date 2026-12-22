@@ -129,21 +129,41 @@ pub(super) fn known_release() -> bool {
         && !env!("BA_BUILD_COMMIT").ends_with("-dirty")
 }
 
-/// Common source, exact shim and colour resources bind the preview ABI.
-/// Native executables, driver and device class remain in the lane profile.
-/// Different native profiles require a common release and a paired-frame
-/// comparison on this scene before a worker can receive a production lease.
-pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
+fn base_abi_hasher(ocio: &Path) -> Result<Sha256> {
     let mut h = Sha256::new();
     h.update(b"baku/render/2:bundle/2:");
     let commit = env!("BA_FARM_COMMIT");
     h.update(commit);
     h.update(env!("BA_BUILD_VERSION"));
     h.update([u8::from(cfg!(feature = "script"))]);
+    fingerprint(&mut h, ocio)?;
+    Ok(h)
+}
+
+pub(super) fn mixed_gpu_abi_for_ocio(ocio: &Path) -> Result<Hash> {
+    let mut h = base_abi_hasher(ocio)?;
+    h.update(b"mixed-gpu/1");
+    Ok(h.finalize().into())
+}
+
+/// Deterministic `mixed-gpu/1` common ABI digest for this clean release.
+/// Requires zero local GPU hardware or drivers, enabling CPU-only Home hosts
+/// to admit and schedule cloud GPU workers (`OptiX`, `CUDA`, `Metal`).
+pub(super) fn mixed_gpu_abi() -> Result<Hash> {
+    ensure!(known_release(), "unknown release identity");
+    let runtime = cycles_runtime_dir()?;
+    mixed_gpu_abi_for_ocio(&runtime.join("colormanagement").join("config.ocio"))
+}
+
+/// Common source, exact shim and colour resources bind the preview ABI.
+/// Native executables, driver and device class remain in the lane profile.
+/// Different native profiles require a common release and a paired-frame
+/// comparison on this scene before a worker can receive a production lease.
+pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     let runtime = cycles_runtime_dir()?;
     let worker = runtime.join(crate::CYCLES_WORKER_EXE);
     let ocio = runtime.join("colormanagement").join("config.ocio");
-    fingerprint(&mut h, &ocio)?;
+    let mut h = base_abi_hasher(&ocio)?;
     if mixed {
         ensure!(known_release(), "unknown release identity");
         h.update(if device == Device::Cpu {

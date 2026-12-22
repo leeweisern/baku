@@ -653,8 +653,110 @@ fn channel_field(
         ("Lamp", "size") => scalar("area_size", [1e-5, f32::MAX]),
         ("Lamp", "size_y") => scalar("area_sizey", [1e-5, f32::MAX]),
         ("Lamp", "angle") => scalar("sun_angle", [0., PI]),
+        ("Material", "diffuse_color") => ["r", "g", "b", "a"]
+            .get(at)
+            .map(|field| (*field, 0, POSITIVE)),
+        ("Material", "metallic") => scalar("metallic", [0., 1.]),
+        ("Material", "roughness") => scalar("roughness", [0., 1.]),
+        ("Material", "specular_intensity") => scalar("spec", [0., 1.]),
+        ("World", "color") => ["horr", "horg", "horb"]
+            .get(at)
+            .map(|field| (*field, 0, POSITIVE)),
         _ => None,
     }
+}
+
+fn float_bytes(value: f32, endian: ba_blend::Endian) -> [u8; 4] {
+    match endian {
+        ba_blend::Endian::Little => value.to_le_bytes(),
+        ba_blend::Endian::Big => value.to_be_bytes(),
+    }
+}
+
+fn int_bytes(value: i32, width: usize, endian: ba_blend::Endian) -> Option<Vec<u8>> {
+    Some(match (width, endian) {
+        (1, _) => vec![value as u8],
+        (2, ba_blend::Endian::Little) => (value as i16).to_le_bytes().to_vec(),
+        (2, ba_blend::Endian::Big) => (value as i16).to_be_bytes().to_vec(),
+        (4, ba_blend::Endian::Little) => value.to_le_bytes().to_vec(),
+        (4, ba_blend::Endian::Big) => value.to_be_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
+/// Resolve an animated `bNodeTree` socket `default_value` channel to the owned
+/// SDNA `bNodeSocketValue*` block, byte offset and replacement bytes.
+fn node_socket_patch(
+    owner_id_old: u64,
+    tree: ba_blend::Value<'_>,
+    path: &str,
+    index: i32,
+    value: f32,
+    endian: ba_blend::Endian,
+) -> Option<(super::Key, usize, Vec<u8>)> {
+    if !value.is_finite() || tree.ty() != "bNodeTree" {
+        return None;
+    }
+    let (node_name, is_output, selector) =
+        ba_anim::binding::parse_node_socket_default_path(path).ok()??;
+    let node = tree.list("nodes").find(|node| {
+        let name = node.string("name");
+        name == node_name
+            || (name.is_empty() && node.string("label") == node_name)
+            || node.string("label") == node_name
+    })?;
+    let list_name = if is_output { "outputs" } else { "inputs" };
+    let socket = match selector {
+        ba_anim::binding::SocketSelector::Index(i) => node.list(list_name).nth(i)?,
+        ba_anim::binding::SocketSelector::Name(ref wanted) => node
+            .list(list_name)
+            .find(|s| s.string("identifier") == wanted)
+            .or_else(|| node.list(list_name).find(|s| s.string("name") == wanted))?,
+    };
+    let default_val = socket.follow("default_value")?;
+    let (slot, bytes) = match default_val.ty() {
+        "bNodeSocketValueFloat" if matches!(index, 0 | -1) => {
+            let slot = default_val.field("value")?.at(0)?;
+            if slot.bytes().len() != 4 {
+                return None;
+            }
+            (slot, float_bytes(value, endian).to_vec())
+        }
+        "bNodeSocketValueRGBA" if (0..4).contains(&index) => {
+            let slot = default_val.field("value")?.at(index as usize)?;
+            if slot.bytes().len() != 4 {
+                return None;
+            }
+            (slot, float_bytes(value, endian).to_vec())
+        }
+        "bNodeSocketValueVector" if (0..3).contains(&index) => {
+            let slot = default_val.field("value")?.at(index as usize)?;
+            if slot.bytes().len() != 4 {
+                return None;
+            }
+            (slot, float_bytes(value, endian).to_vec())
+        }
+        "bNodeSocketValueInt" if matches!(index, 0 | -1) => {
+            let slot = default_val.field("value")?.at(0)?;
+            let bytes = int_bytes(value.round() as i32, slot.bytes().len(), endian)?;
+            (slot, bytes)
+        }
+        "bNodeSocketValueBoolean" if matches!(index, 0 | -1) => {
+            let slot = default_val.field("value")?.at(0)?;
+            let b = i32::from(value != 0.0);
+            let bytes = int_bytes(b, slot.bytes().len(), endian)?;
+            (slot, bytes)
+        }
+        _ => return None,
+    };
+    if slot.bytes() == bytes.as_slice() {
+        return None;
+    }
+    Some((
+        super::Key::data(owner_id_old, default_val.old()),
+        slot.offset(),
+        bytes,
+    ))
 }
 
 /// The bit of an object's visibility flags that RNA property `path` is.
@@ -737,62 +839,137 @@ impl super::Document {
     /// Feed the copy to the regular bridge *before* parenting and constraints.
     fn sample_channels(&mut self) -> Result<()> {
         let file = self.file.blend();
+        let endian = file.header().endian;
         let frame = self.frame() as f32 + super::scene(file).map_or(0., |s| s.float("r.subframe"));
-        let mut actions = None;
-        let mut patches = Vec::new();
+        let mut actions_cache: Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)> =
+            None;
+        let mut patches: Vec<(super::Key, usize, Vec<u8>)> = Vec::new();
         let mut flags = Vec::new();
-        for code in ["OB", "CA", "LA"] {
-            for id in file.ids(code) {
-                let Some(adt) = id.follow("adt") else {
-                    continue;
-                };
-                let mut values = ba_anim::action::Values::new();
-                // The bridge samples object actions itself, before parenting: all of an
-                // object's channels but its visibility flags, which it reads as stored.
-                if let Some(data) = ba_anim::action::anim_data(id)
+
+        let eval_adt =
+            |owner: ba_blend::Value<'_>,
+             sample_action: bool,
+             only_visibility: bool,
+             cache: &mut Option<(Vec<ba_blend::rig::Action>, ba_anim::fmodifier::Stacks)>|
+             -> Option<(ba_anim::action::Values, ba_anim::action::Values)> {
+                let adt = owner.follow("adt")?;
+                let mut action_vals = ba_anim::action::Values::new();
+                if sample_action
+                    && let Some(data) = ba_anim::action::anim_data(owner)
                     && (data.action != 0 || !data.tracks.is_empty())
-                    && (code != "OB" || keys_visibility(file, &data))
                 {
-                    let actions: &Vec<_> = actions.get_or_insert_with(|| file.actions().collect());
-                    if let Ok(mut sampled) = ba_anim::action::evaluate(
+                    let (actions, stacks) = cache.get_or_insert_with(|| {
+                        let acts: Vec<_> = file.actions().collect();
+                        let st = ba_anim::fmodifier::stacks(file, &acts);
+                        (acts, st)
+                    });
+                    if let Ok(mut sampled) = ba_anim::action::evaluate_with(
                         &data,
                         actions,
                         frame,
                         &ba_anim::action::Values::new(),
+                        stacks,
                     ) {
-                        if code == "OB" {
+                        if only_visibility {
                             sampled.retain(|(path, _), _| visibility_bit(path).is_some());
                         }
-                        values = sampled;
+                        action_vals = sampled;
                     }
                 }
+                let mut driver_vals = ba_anim::action::Values::new();
                 // An existing file can contain non-simple drivers, and a
                 // simple one can divide by zero. Those channels keep their
                 // authored value; there is no interpreter fallback.
                 if adt.ptr("drivers.first") != 0
-                    && let Ok(drivers) = ba_anim::driver::Drivers::read(id)
+                    && let Ok(drivers) = ba_anim::driver::Drivers::read_at(owner, frame)
                 {
-                    let mut driven = values.clone();
+                    let mut driven = action_vals.clone();
                     if drivers.evaluate(frame, &mut driven).is_ok() {
-                        values = driven;
+                        for (dpath, dindex) in drivers.driven_channels() {
+                            if let Some(&val) = driven.get(&(dpath.to_owned(), dindex)) {
+                                driver_vals.insert((dpath.to_owned(), dindex), val);
+                            }
+                        }
                     }
                 }
-                for ((path, index), value) in values {
-                    if code == "OB"
-                        && let Some(bit) = visibility_bit(&path)
-                    {
-                        flags.extend(visibility_patch(id, bit, value, file.header().endian));
-                        continue;
+                Some((action_vals, driver_vals))
+            };
+
+        for code in ["OB", "CA", "LA", "MA", "WO"] {
+            for id in file.ids(code) {
+                let sample_action = code != "OB"
+                    || ba_anim::action::anim_data(id)
+                        .is_some_and(|data| keys_visibility(file, &data));
+                if let Some((action_vals, driver_vals)) =
+                    eval_adt(id, sample_action, code == "OB", &mut actions_cache)
+                {
+                    let embedded_tree = matches!(code, "MA" | "WO" | "LA")
+                        .then(|| id.follow("nodetree").filter(|t| t.ty() == "bNodeTree"))
+                        .flatten();
+                    for values in [action_vals, driver_vals] {
+                        for ((path, index), value) in values {
+                            if code == "OB"
+                                && let Some(bit) = visibility_bit(&path)
+                            {
+                                flags.extend(visibility_patch(id, bit, value, endian));
+                                continue;
+                            }
+                            if let Some(tree) = embedded_tree
+                                && let Some(patch) =
+                                    node_socket_patch(id.old(), tree, &path, index, value, endian)
+                            {
+                                patches.push(patch);
+                                continue;
+                            }
+                            let Some(field) = channel_field(id, &path, index) else {
+                                continue;
+                            };
+                            let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
+                                continue;
+                            };
+                            if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite()
+                            {
+                                let [min, max] = field.2;
+                                let bytes = float_bytes(value.clamp(min, max), endian);
+                                if slot.bytes() != bytes.as_slice() {
+                                    patches.push((
+                                        super::Key::id(id.old()),
+                                        slot.offset(),
+                                        bytes.to_vec(),
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    let Some(field) = channel_field(id, &path, index) else {
-                        continue;
-                    };
-                    let Some(slot) = id.field(field.0).and_then(|v| v.at(field.1)) else {
-                        continue;
-                    };
-                    if slot.bytes().len() == 4 && slot.ty() == "float" && value.is_finite() {
-                        let [min, max] = field.2;
-                        patches.push((id.old(), slot.offset(), value.clamp(min, max)));
+                }
+                if matches!(code, "MA" | "WO" | "LA")
+                    && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
+                    && let Some((action_vals, driver_vals)) =
+                        eval_adt(tree, true, false, &mut actions_cache)
+                {
+                    for values in [action_vals, driver_vals] {
+                        for ((path, index), value) in values {
+                            if let Some(patch) =
+                                node_socket_patch(id.old(), tree, &path, index, value, endian)
+                            {
+                                patches.push(patch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for tree in file.ids("NT") {
+            if let Some((action_vals, driver_vals)) =
+                eval_adt(tree, true, false, &mut actions_cache)
+            {
+                for values in [action_vals, driver_vals] {
+                    for ((path, index), value) in values {
+                        if let Some(patch) =
+                            node_socket_patch(tree.old(), tree, &path, index, value, endian)
+                        {
+                            patches.push(patch);
+                        }
                     }
                 }
             }
@@ -807,12 +984,15 @@ impl super::Document {
                     .ok_or_else(|| ShimError::range("visibility flags outside the object"))?;
                 *byte = if hidden { *byte | bit } else { *byte & !bit };
             }
-            for (old, offset, value) in patches {
-                let bytes = match file.header().endian {
-                    ba_blend::Endian::Little => value.to_le_bytes(),
-                    ba_blend::Endian::Big => value.to_be_bytes(),
-                };
-                edit.bytes_mut(super::Key::id(old))?[offset..offset + 4].copy_from_slice(&bytes);
+            for (key, offset, bytes) in patches {
+                let end = offset
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| ShimError::range("channel patch offset overflow"))?;
+                let dst = edit
+                    .bytes_mut(key)?
+                    .get_mut(offset..end)
+                    .ok_or_else(|| ShimError::range("channel patch outside block"))?;
+                dst.copy_from_slice(&bytes);
             }
             let (sampled, graph) = lower(&edit.finish()?, &self.path)?;
             self.graph = graph;
@@ -1026,6 +1206,439 @@ mod tests {
         );
         let geo = engine.evaluate_mesh_stack(original.entity, &Engine::cpu(), &[])?;
         assert_eq!(evaluated_mesh(&geo, original.entity)?.triangles.len(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn material_and_world_node_tree_keyframes_and_drivers_evaluate_bsg1() -> Result<()> {
+        use crate::dom::Kind;
+        use ba_scene_graph::shader::Value as ShaderValue;
+
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let cube = engine.find(Kind::Object, "Cube")?;
+        let ctl = engine.create_object("Ctl", None)?;
+        let scene = engine.active_scene()?;
+        engine.set_vec(ctl, "location", &[0.4, 0.0, 0.0])?;
+        engine.keyframe_insert(ctl, "location", 0, Some(1.0))?;
+        engine.set_vec(ctl, "location", &[1.6, 0.0, 0.0])?;
+        engine.keyframe_insert(ctl, "location", 0, Some(50.0))?;
+        engine.idprop_set(ctl, "gain", serde_json::json!(0.5))?;
+
+        // 1. Material with Emission Strength keyed via numeric socket index inputs[1] (0.1 @ f1 -> 0.8 @ f50).
+        let mat_emit = engine.create(Kind::Material, "EmitMat")?;
+        engine.set_bool(mat_emit, "use_nodes", true)?;
+        let nt_emit = engine.node_tree(mat_emit)?.unwrap();
+        for node in engine.collection_items(nt_emit, "nodes")? {
+            if engine.value(node)?.string("idname") != "ShaderNodeOutputMaterial" {
+                engine.remove_node(nt_emit, node)?;
+            }
+        }
+        let out_emit = engine.collection_items(nt_emit, "nodes")?[0];
+        let emit_node = engine.create_node(nt_emit, "ShaderNodeEmission", "Emission")?;
+        let _col_sock =
+            engine.create_input_socket(emit_node, "NodeSocketColor", "Color", "Color")?;
+        let str_sock =
+            engine.create_input_socket(emit_node, "NodeSocketFloat", "Strength", "Strength")?;
+        let emit_out =
+            engine.create_output_socket(emit_node, "NodeSocketShader", "Emission", "Emission")?;
+        let surface_in = engine.collection_items(out_emit, "inputs")?[0];
+        engine.create_link(nt_emit, emit_node, emit_out, out_emit, surface_in)?;
+        engine.set_socket_float(str_sock, 0.1)?;
+        engine.keyframe_insert(
+            nt_emit,
+            "nodes[\"Emission\"].inputs[1].default_value",
+            0,
+            Some(1.0),
+        )?;
+        engine.set_socket_float(str_sock, 0.8)?;
+        engine.keyframe_insert(
+            nt_emit,
+            "nodes[\"Emission\"].inputs[1].default_value",
+            0,
+            Some(50.0),
+        )?;
+        let cube_mesh = engine.ptr(cube, "data")?.unwrap();
+        engine.clear_materials(cube_mesh)?;
+        engine.append_material(cube_mesh, mat_emit)?;
+
+        // 2. Material with keyed ShaderNodeValue, keyed Base Color RGBA, frame/60 driver, and TRANSFORMS*SINGLE_PROP driver.
+        let mat_multi = engine.create(Kind::Material, "MultiMat")?;
+        engine.set_bool(mat_multi, "use_nodes", true)?;
+        let nt_multi = engine.node_tree(mat_multi)?.unwrap();
+        let bsdf = engine
+            .collection_items(nt_multi, "nodes")?
+            .into_iter()
+            .find(|&n| engine.value(n).unwrap().string("idname") == "ShaderNodeBsdfPrincipled")
+            .unwrap();
+        let bsdf_inputs = engine.collection_items(bsdf, "inputs")?;
+        let base_color = bsdf_inputs
+            .iter()
+            .copied()
+            .find(|&s| engine.value(s).unwrap().string("name") == "Base Color")
+            .unwrap();
+        let roughness = bsdf_inputs
+            .iter()
+            .copied()
+            .find(|&s| engine.value(s).unwrap().string("name") == "Roughness")
+            .unwrap();
+        let emit_str = bsdf_inputs
+            .iter()
+            .copied()
+            .find(|&s| engine.value(s).unwrap().string("name") == "Emission Strength")
+            .unwrap();
+
+        engine.set_vec(base_color, "default_value", &[0.1, 0.2, 0.9, 1.0])?;
+        engine.keyframe_insert(base_color, "default_value", -1, Some(1.0))?;
+        engine.set_vec(base_color, "default_value", &[0.9, 0.4, 0.1, 1.0])?;
+        engine.keyframe_insert(base_color, "default_value", -1, Some(50.0))?;
+
+        let val_node = engine.create_node(nt_multi, "ShaderNodeValue", "Value")?;
+        let val_out = engine.create_output_socket(val_node, "NodeSocketFloat", "Value", "Value")?;
+        engine.set_socket_float(val_out, 0.25)?;
+        engine.keyframe_insert(
+            nt_multi,
+            "nodes[\"Value\"].outputs[0].default_value",
+            0,
+            Some(1.0),
+        )?;
+        engine.set_socket_float(val_out, 1.75)?;
+        engine.keyframe_insert(val_out, "default_value", -1, Some(50.0))?;
+
+        let drv_frame = engine.driver_add(emit_str, "default_value", 0)?[0];
+        engine.driver_set_expression(drv_frame, "frame / 60")?;
+
+        let drv_tx = engine.driver_add(roughness, "default_value", 0)?[0];
+        let ch = engine.ptr(drv_tx, "driver")?.unwrap();
+        let v_tx = engine.driver_variable_add(ch, "tx")?;
+        engine.driver_set_variable_type_name(v_tx, "TRANSFORMS")?;
+        engine.driver_set_target_id(v_tx, 0, Some(ctl))?;
+        engine.driver_set_target_transform_type(v_tx, 0, "LOC_X")?;
+        engine.driver_set_target_transform_space(v_tx, 0, "WORLD_SPACE")?;
+        let v_g = engine.driver_variable_add(ch, "g")?;
+        engine.driver_set_variable_type_name(v_g, "SINGLE_PROP")?;
+        engine.driver_set_target(v_g, 0, Some(ctl), "[\"gain\"]")?;
+        engine.driver_set_expression(drv_tx, "tx * g")?;
+
+        // 3. World.node_tree Background Strength keyed 0.05 @ f1 -> 1.25 @ f50.
+        let world = engine.create(Kind::World, "AnimWorld")?;
+        engine.set_bool(world, "use_nodes", true)?;
+        engine.set_ptr(scene, "world", Some(world))?;
+        let wnt = engine.node_tree(world)?.unwrap();
+        let bg = engine
+            .collection_items(wnt, "nodes")?
+            .into_iter()
+            .find(|&n| engine.value(n).unwrap().string("idname") == "ShaderNodeBackground")
+            .unwrap();
+        let bg_strength = engine
+            .collection_items(bg, "inputs")?
+            .into_iter()
+            .find(|&s| engine.value(s).unwrap().string("name") == "Strength")
+            .unwrap();
+        engine.set_f64(bg_strength, "default_value", 0.05)?;
+        engine.keyframe_insert(bg_strength, "default_value", -1, Some(1.0))?;
+        engine.set_f64(bg_strength, "default_value", 1.25)?;
+        engine.keyframe_insert(bg_strength, "default_value", -1, Some(50.0))?;
+
+        // Save and reopen to verify full .blend persistence.
+        let saved = engine.exact_save().to_vec();
+        let mut reopened = NativeEngine::from_bytes(&saved)?;
+
+        for (f, exp_emit, exp_val, exp_col, exp_drv, exp_rough, exp_world) in [
+            (
+                1,
+                0.1_f32,
+                0.25_f32,
+                [0.1_f32, 0.2, 0.9, 1.0],
+                1.0 / 60.0,
+                0.2_f32,
+                0.05_f32,
+            ),
+            (
+                30,
+                0.543_f32,
+                1.19_f32,
+                [0.5_f32, 0.3, 0.4, 1.0],
+                0.5_f32,
+                0.555_f32,
+                0.76_f32,
+            ),
+            (
+                50,
+                0.8_f32,
+                1.75_f32,
+                [0.9_f32, 0.4, 0.1, 1.0],
+                50.0 / 60.0,
+                0.8_f32,
+                1.25_f32,
+            ),
+            (
+                60,
+                0.8_f32,
+                1.75_f32,
+                [0.9_f32, 0.4, 0.1, 1.0],
+                1.0_f32,
+                0.8_f32,
+                1.25_f32,
+            ),
+        ] {
+            reopened.frame_set(f)?;
+            let m1 = reopened.find(Kind::Material, "EmitMat")?;
+            let t1 = reopened.node_tree(m1)?.unwrap();
+            let s1 = reopened
+                .animated_values(
+                    t1,
+                    "nodes[\"Emission\"].inputs[\"Strength\"].default_value",
+                    1,
+                )?
+                .unwrap()[0]
+                .unwrap();
+            let s1_idx = reopened
+                .animated_values(t1, "nodes[\"Emission\"].inputs[1].default_value", 1)?
+                .unwrap()[0]
+                .unwrap();
+            assert!((s1 - s1_idx).abs() < 1e-6);
+            if matches!(f, 1 | 50 | 60) {
+                assert!((s1 - exp_emit).abs() < 1e-5, "f={f} emit={s1}");
+            } else {
+                assert!(s1 > 0.15 && s1 < 0.75, "f={f} interpolated emit={s1}");
+            }
+
+            let m2 = reopened.find(Kind::Material, "MultiMat")?;
+            let t2 = reopened.node_tree(m2)?.unwrap();
+            let v_read = reopened
+                .animated_values(t2, "nodes[\"Value\"].outputs[\"Value\"].default_value", 1)?
+                .unwrap()[0]
+                .unwrap();
+            let c_read: Vec<f32> = reopened
+                .animated_values(
+                    t2,
+                    "nodes[\"Principled BSDF\"].inputs[\"Base Color\"].default_value",
+                    4,
+                )?
+                .unwrap()
+                .into_iter()
+                .map(Option::unwrap)
+                .collect();
+            let d_read = reopened
+                .animated_values(
+                    t2,
+                    "nodes[\"Principled BSDF\"].inputs[\"Emission Strength\"].default_value",
+                    1,
+                )?
+                .unwrap()[0]
+                .unwrap();
+            let r_read = reopened
+                .animated_values(
+                    t2,
+                    "nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value",
+                    1,
+                )?
+                .unwrap()[0]
+                .unwrap();
+            assert!((d_read - exp_drv).abs() < 1e-5, "f={f} drv={d_read}");
+            if matches!(f, 1 | 50 | 60) {
+                assert!((v_read - exp_val).abs() < 1e-5, "f={f} val={v_read}");
+                assert!((r_read - exp_rough).abs() < 1e-5, "f={f} rough={r_read}");
+                for i in 0..4 {
+                    assert!(
+                        (c_read[i] - exp_col[i]).abs() < 1e-5,
+                        "f={f} col[{i}]={}",
+                        c_read[i]
+                    );
+                }
+            } else {
+                let _ = (exp_val, exp_col, exp_rough, exp_world);
+                assert!(v_read > 0.3 && v_read < 1.7);
+                assert!(r_read > 0.22 && r_read < 0.78);
+            }
+
+            // Verify BSG1 evaluated MaterialGraph and World shader hashes & parameters update per frame!
+            let bsg = crate::scene::rebuild(&reopened.snapshot()).unwrap();
+            let emit_graph = bsg
+                .materials
+                .values()
+                .find(|g| g.nodes.values().any(|n| n.ty == "emission"))
+                .expect("emission material in BSG1");
+            let emit_node_bsg = emit_graph
+                .nodes
+                .values()
+                .find(|n| n.ty == "emission")
+                .unwrap();
+            assert_eq!(
+                emit_node_bsg.params.get("strength"),
+                Some(&ShaderValue::F32(s1))
+            );
+            let world_bytes = bsg
+                .resources
+                .bytes(bsg.world.shader)
+                .expect("world shader slab");
+            let strings_h: [u8; 32] = world_bytes[32..64].try_into().unwrap();
+            let strings_bytes = bsg.resources.bytes(strings_h).expect("world strings slab");
+            let world_graph =
+                ba_scene_graph::MaterialGraph::decode(world_bytes, strings_bytes).unwrap();
+            let bg_node = world_graph
+                .nodes
+                .values()
+                .find(|n| n.ty == "background_shader")
+                .unwrap();
+            if matches!(f, 1 | 50 | 60) {
+                assert_eq!(
+                    bg_node.params.get("strength"),
+                    Some(&ShaderValue::F32(exp_world))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_sampling_and_dither_roundtrip_blend_to_cycles_profile() -> Result<()> {
+        use std::process::Command;
+
+        let mut engine = NativeEngine::from_bytes(
+            &ResetSpec {
+                factory: true,
+                ..Default::default()
+            }
+            .encode()?,
+        )?;
+        let scene = engine.active_scene()?;
+        assert_eq!(
+            engine.get_json(scene, "cycles.use_adaptive_sampling")?,
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            engine.get_json(scene, "cycles.adaptive_threshold")?,
+            serde_json::json!(0.01)
+        );
+        assert_eq!(
+            engine.get_json(scene, "cycles.adaptive_min_samples")?,
+            serde_json::json!(0)
+        );
+        engine.set_json(
+            scene,
+            "cycles.use_adaptive_sampling",
+            serde_json::json!(true),
+        )?;
+        engine.set_json(scene, "cycles.adaptive_threshold", serde_json::json!(0.02))?;
+        engine.set_json(scene, "cycles.adaptive_min_samples", serde_json::json!(16))?;
+        engine.set_json(scene, "render.dither_intensity", serde_json::json!(1.25))?;
+
+        let reopened = NativeEngine::from_bytes(engine.exact_save())?;
+        let sc_re = reopened.active_scene()?;
+        assert_eq!(
+            reopened.get_json(sc_re, "cycles.use_adaptive_sampling")?,
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            reopened.get_json(sc_re, "cycles.adaptive_threshold")?,
+            serde_json::json!(0.02)
+        );
+        assert_eq!(
+            reopened.get_json(sc_re, "cycles.adaptive_min_samples")?,
+            serde_json::json!(16)
+        );
+        let bsg_on = crate::scene::rebuild(&reopened.snapshot()).unwrap();
+        assert!(
+            bsg_on.provenance.contains("\ncycles-v2 1 0.02 16 1.25"),
+            "provenance={:?}",
+            bsg_on.provenance
+        );
+
+        let mut off_engine = NativeEngine::from_bytes(reopened.exact_save())?;
+        let sc_off = off_engine.active_scene()?;
+        off_engine.set_json(
+            sc_off,
+            "cycles.use_adaptive_sampling",
+            serde_json::json!(false),
+        )?;
+        off_engine.set_json(sc_off, "cycles.adaptive_threshold", serde_json::json!(0.01))?;
+        off_engine.set_json(sc_off, "cycles.adaptive_min_samples", serde_json::json!(0))?;
+        off_engine.set_json(sc_off, "render.dither_intensity", serde_json::json!(0.0))?;
+        let bsg_off = crate::scene::rebuild(&off_engine.snapshot()).unwrap();
+        assert!(
+            !bsg_off.provenance.contains("\ncycles-v2 "),
+            "provenance={:?}",
+            bsg_off.provenance
+        );
+
+        // Compile and run the C++ CyclesProfile::read against both provenances and a legacy BSG1 header.
+        let dir = tempfile::tempdir()?;
+        let cpp = dir.path().join("check_profile.cpp");
+        let bin = dir
+            .path()
+            .join(format!("check_profile{}", std::env::consts::EXE_SUFFIX));
+        let worker_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/ba-cycles-worker");
+        std::fs::write(
+            &cpp,
+            r#"#include "cycles_profile.h"
+#include <cassert>
+#include <cmath>
+#include <string>
+
+int main(int argc, char **argv) {
+  assert(argc == 3);
+  const auto p_raw = ba::CyclesProfile::read("ba-core native");
+  assert(!p_raw.adaptive_sampling);
+  assert(std::fabs(p_raw.adaptive_threshold - 0.01f) < 1e-6f);
+  assert(p_raw.adaptive_min_samples == 0);
+  assert(p_raw.dither == 0.0f);
+
+  const auto p_on = ba::CyclesProfile::read(argv[1]);
+  assert(p_on.adaptive_sampling);
+  assert(std::fabs(p_on.adaptive_threshold - 0.02f) < 1e-6f);
+  assert(p_on.adaptive_min_samples == 16);
+  assert(std::fabs(p_on.dither - 1.25f) < 1e-6f);
+
+  const auto p_off = ba::CyclesProfile::read(argv[2]);
+  assert(!p_off.adaptive_sampling);
+  assert(std::fabs(p_off.adaptive_threshold - 0.01f) < 1e-6f);
+  assert(p_off.adaptive_min_samples == 0);
+  assert(p_off.dither == 0.0f);
+  return 0;
+}
+"#,
+        )?;
+        let cxx = std::env::var_os("CXX").unwrap_or_else(|| {
+            if cfg!(target_env = "msvc") {
+                "cl".into()
+            } else {
+                "c++".into()
+            }
+        });
+        let mut cmd = Command::new(cxx);
+        cmd.current_dir(dir.path());
+        if cfg!(target_env = "msvc") {
+            cmd.args(["/EHsc", "/std:c++20"])
+                .arg(format!("/I{}", worker_dir.display()))
+                .arg(format!("/Fe:{}", bin.display()))
+                .arg(&cpp);
+        } else {
+            cmd.args(["-std=c++20"])
+                .arg(format!("-I{}", worker_dir.display()))
+                .arg(&cpp)
+                .arg("-o")
+                .arg(&bin);
+        }
+        assert!(
+            cmd.status()?.success(),
+            "failed to compile CyclesProfile C++ roundtrip check"
+        );
+        assert!(
+            Command::new(&bin)
+                .arg(&bsg_on.provenance)
+                .arg(&bsg_off.provenance)
+                .status()?
+                .success(),
+            "CyclesProfile::read C++ roundtrip assertion failed"
+        );
         Ok(())
     }
 }

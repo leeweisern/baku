@@ -18,6 +18,7 @@ name = "ba"
 path = "src/main.rs"
 
 [dependencies]
+ba-commands = { path = "../ba-commands", default-features = false, features = ["script"] }
 ba-native-script = { path = "../ba-native-script" }
 ba-core = { path = "../ba-core", default-features = false }
 log = { version = "0.4", features = ["max_level_info"], optional = true }

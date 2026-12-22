@@ -48,6 +48,7 @@ ba run scene.js --render final.png --spp 32 --size 960x960 --out model.glb --dev
 - **Surgical live edits:** Pass `--session NAME` and use `doc.update(name, patch)`, `doc.replace`, `doc.cut`, `doc.add`, `doc.remove`, `group(..., { pivot })`, `key(...)`, and `turntable(frames)` without rebuilding unrelated parts.
 - **Self-teaching errors:** Single-line `error[BAxxx]` with `got`, `help`, and `fix`. Check `qa` for `watertight`, `open`, `nonWatertight`, `floating`, `clearances`, `warnings`.
 - **Ortho-ruler contact sheets:** `studio("product", { rulers: true })` (or `rulers(true)`) overlays camera-only labeled meter `(X, Z)`, `(Y, Z)`, and `(X, Y)` rulers/grids onto ortho views while keeping 3/4 hero renders and `qa` clean.
+- **Batch & macros:** `ba macro list|show|save|record|run` replays verified JS across files/globs in parallel for zero tokens (built-ins: `qa_audit`, `normalize_pivot`, `material_swap`, `studio_relight`, `turntable`).
 
 ## Other capabilities
 

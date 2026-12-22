@@ -80,6 +80,27 @@ impl Drivers {
     /// are skipped as Blender does. Unsupported (non-simple) expressions are
     /// rejected rather than executed.
     pub fn read(owner: Value<'_>) -> anyhow::Result<Self> {
+        Self::read_inner(owner, None, &mut HashSet::new())
+    }
+
+    /// Read the drivers from `owner`'s AnimData, evaluating property, transform,
+    /// distance, rotation-difference and context variables at `frame`.
+    pub fn read_at(owner: Value<'_>, frame: f32) -> anyhow::Result<Self> {
+        Self::read_inner(owner, Some(frame), &mut HashSet::new())
+    }
+
+    /// Yield the `(rna_path, array_index)` pair of every active driver channel.
+    pub fn driven_channels(&self) -> impl Iterator<Item = (&str, i32)> {
+        self.drivers
+            .iter()
+            .map(|driver| (driver.path.as_str(), driver.index))
+    }
+
+    fn read_inner(
+        owner: Value<'_>,
+        frame: Option<f32>,
+        visited: &mut HashSet<u64>,
+    ) -> anyhow::Result<Self> {
         let Some(adt) = owner.follow("adt") else {
             return Ok(Self {
                 drivers: Vec::new(),
@@ -135,10 +156,12 @@ impl Drivers {
                 let mut indexed_guard = None;
                 let value = read_variable(
                     variable,
-                    file_key(owner),
+                    owner,
+                    frame,
                     &mut budget,
                     &mut animated,
                     &mut indexed_guard,
+                    visited,
                 )?;
                 guards.extend(animated.into_iter().map(|path| ((path, 0), value as f32)));
                 if let Some((gpath, gidx)) = indexed_guard {
@@ -848,7 +871,8 @@ fn parse_rna_path(path: &str) -> Option<Vec<PathSegment>> {
             if pos >= bytes.len() {
                 return None;
             }
-            if bytes[pos] == b'"' {
+            if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+                let quote = bytes[pos];
                 pos += 1;
                 let start = pos;
                 let mut escaped = false;
@@ -861,7 +885,7 @@ fn parse_rna_path(path: &str) -> Option<Vec<PathSegment>> {
                     } else if byte == b'\\' {
                         escaped = true;
                         pos += 1;
-                    } else if byte == b'"' {
+                    } else if byte == quote {
                         end = Some(pos);
                         pos += 1;
                         break;
@@ -1119,14 +1143,566 @@ fn resolve_builtin_rna(id: Value<'_>, path: &str) -> Option<(f64, Option<(String
     }
 }
 
+fn sample_datablock_at(target: Value<'_>, frame: f32, visited: &mut HashSet<u64>) -> Values {
+    let mut out = Values::new();
+    let file = target.file();
+    if let Some(data) = crate::action::anim_data(target)
+        && (data.action != 0 || !data.tracks.is_empty())
+    {
+        let actions: Vec<_> = file.actions().collect();
+        let stacks = crate::fmodifier::stacks(file, &actions);
+        if let Ok(sampled) =
+            crate::action::evaluate_with(&data, &actions, frame, &Values::new(), &stacks)
+        {
+            out = sampled;
+        }
+    }
+    if target
+        .follow("adt")
+        .is_some_and(|adt| adt.ptr("drivers.first") != 0)
+        && visited.insert(target.old())
+    {
+        if let Ok(drivers) = Drivers::read_inner(target, Some(frame), visited) {
+            let mut driven = out.clone();
+            if drivers.evaluate(frame, &mut driven).is_ok() {
+                out = driven;
+            }
+        }
+        visited.remove(&target.old());
+    }
+    out
+}
+
+fn split_trailing_component(path: &str) -> (&str, Option<i32>) {
+    if let Some(open) = path.rfind('[')
+        && path.ends_with(']')
+    {
+        let inner = &path[open + 1..path.len() - 1];
+        if let Ok(idx) = inner.parse::<i32>()
+            && idx >= 0
+        {
+            return (&path[..open], Some(idx));
+        }
+    }
+    if let Some((base, tail)) = path.rsplit_once('.')
+        && let Some(idx) = member_index(tail, 4)
+    {
+        return (base, Some(idx as i32));
+    }
+    (path, None)
+}
+
+fn resolve_node_tree_value(
+    tree_val: Value<'_>,
+    rel_path: &str,
+    frame: f32,
+    visited: &mut HashSet<u64>,
+) -> Option<f64> {
+    let (socket_path, comp) = split_trailing_component(rel_path);
+    let (node_name, is_output, selector) =
+        crate::binding::parse_node_socket_default_path(socket_path).ok()??;
+    let mut tree = ba_blend::material::NodeTree::from_value(tree_val);
+    let sampled = sample_datablock_at(tree_val, frame, visited);
+    for ((p, idx), &v) in &sampled {
+        let _ = crate::binding::apply_node_tree(&mut tree, p, *idx, v);
+    }
+    let node = tree
+        .nodes
+        .iter()
+        .find(|n| n.name == node_name || n.label == node_name)?;
+    let sockets = if is_output {
+        &node.outputs
+    } else {
+        &node.inputs
+    };
+    let sock = match selector {
+        crate::binding::SocketSelector::Index(i) => sockets.get(i)?,
+        crate::binding::SocketSelector::Name(ref name) => sockets
+            .iter()
+            .find(|s| s.identifier == *name)
+            .or_else(|| sockets.iter().find(|s| s.name == *name))?,
+    };
+    let idx = comp.unwrap_or(0) as usize;
+    match &sock.default {
+        ba_blend::material::SocketValue::Float(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
+        ba_blend::material::SocketValue::Int(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
+        ba_blend::material::SocketValue::Menu(v) if comp.unwrap_or(0) == 0 => Some(f64::from(*v)),
+        ba_blend::material::SocketValue::Bool(v) if comp.unwrap_or(0) == 0 => {
+            Some(if *v { 1.0 } else { 0.0 })
+        }
+        ba_blend::material::SocketValue::Color(c) => c.get(idx).copied().map(f64::from),
+        ba_blend::material::SocketValue::Vector(v) if idx < 3 => v.get(idx).copied().map(f64::from),
+        _ => None,
+    }
+}
+
+fn object_local_transform_at(
+    ob: Value<'_>,
+    frame: f32,
+    visited: &mut HashSet<u64>,
+) -> Option<(crate::armature::Transform, glam::Mat4)> {
+    let [w, x, y, z] = ob.floats::<4>("quat");
+    let mut t = crate::armature::Transform {
+        location: ob.floats::<3>("loc").into(),
+        rotation_mode: ob.int("rotmode") as i32,
+        rotation_euler: ob.floats::<3>("rot").into(),
+        rotation_quaternion: glam::Quat::from_xyzw(x, y, z, w),
+        axis: ob.floats::<3>("rotAxis").into(),
+        angle: ob.float("rotAngle"),
+        scale: ob.floats::<3>("size").into(),
+    };
+    let sampled = sample_datablock_at(ob, frame, visited);
+    for ((name, index), &v) in &sampled {
+        let _ = crate::binding::apply_transform(&mut t, name, *index, v);
+    }
+    let [dw, dx, dy, dz] = ob.floats::<4>("dquat");
+    let delta = crate::armature::Transform {
+        rotation_mode: t.rotation_mode,
+        rotation_euler: ob.floats::<3>("drot").into(),
+        rotation_quaternion: glam::Quat::from_xyzw(dx, dy, dz, dw),
+        axis: ob.floats::<3>("drotAxis").into(),
+        angle: ob.float("drotAngle"),
+        ..crate::armature::Transform::default()
+    };
+    let mut full = t;
+    full.location += glam::Vec3::from(ob.floats::<3>("dloc"));
+    if ob.field("dscale").is_some() {
+        full.scale *= glam::Vec3::from(ob.floats::<3>("dscale"));
+    }
+    let m = full.matrix().ok()?;
+    let dm = delta.matrix().ok()?;
+    let local = glam::Mat4 {
+        w_axis: m.w_axis,
+        ..dm * m
+    };
+    Some((t, local))
+}
+
+fn object_world_matrix_at(
+    ob: Value<'_>,
+    frame: f32,
+    visited: &mut HashSet<u64>,
+    chain: &mut HashSet<u64>,
+) -> Option<glam::Mat4> {
+    if !chain.insert(ob.old()) {
+        return None;
+    }
+    let (_, local) = object_local_transform_at(ob, frame, visited)?;
+    let out = if let Some(parent) = ob.follow("parent").filter(|p| p.ty() == "Object") {
+        let inv = ob.floats::<16>("parentinv");
+        let with_inv = if inv != [0.0; 16] {
+            glam::Mat4::from_cols_array(&inv) * local
+        } else {
+            local
+        };
+        let parent_world = object_world_matrix_at(parent, frame, visited, chain)?;
+        parent_world * with_inv
+    } else {
+        local
+    };
+    chain.remove(&ob.old());
+    Some(out)
+}
+
+fn bone_local_transform_at(
+    ob: Value<'_>,
+    bone_name: &str,
+    frame: f32,
+    visited: &mut HashSet<u64>,
+) -> Option<crate::armature::Transform> {
+    let pose = ob.follow("pose")?;
+    let chan = list_values(pose, "chanbase")
+        .ok()?
+        .into_iter()
+        .find(|c| c.string("name") == bone_name)?;
+    let [w, x, y, z] = chan.floats::<4>("quat");
+    let mut t = crate::armature::Transform {
+        location: chan.floats::<3>("loc").into(),
+        rotation_mode: chan.int("rotmode") as i32,
+        rotation_euler: chan.floats::<3>("eul").into(),
+        rotation_quaternion: glam::Quat::from_xyzw(x, y, z, w),
+        axis: chan.floats::<3>("rotAxis").into(),
+        angle: chan.float("rotAngle"),
+        scale: chan.floats::<3>("size").into(),
+    };
+    let sampled = sample_datablock_at(ob, frame, visited);
+    let escaped = bone_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let prefix_dq = format!("pose.bones[\"{escaped}\"]");
+    let prefix_sq = format!("pose.bones['{bone_name}']");
+    for ((path, index), &v) in &sampled {
+        if let Some(prop) = path
+            .strip_prefix(&prefix_dq)
+            .or_else(|| path.strip_prefix(&prefix_sq))
+            .and_then(|rest| rest.strip_prefix('.'))
+        {
+            let _ = crate::binding::apply_transform(&mut t, prop, *index, v);
+        }
+    }
+    Some(t)
+}
+
+fn target_matrix_and_trs_at(
+    target: Value<'_>,
+    frame: f32,
+    visited: &mut HashSet<u64>,
+) -> Option<(glam::Mat4, crate::armature::Transform, bool)> {
+    let id = target.follow("id")?;
+    if id.ty() != "Object" {
+        return None;
+    }
+    let flag = target.int("flag");
+    let local_space = flag & 4 != 0;
+    let transform_space = local_space && (flag & 8 == 0);
+    let bone_name = target.string("pchan_name");
+    if !bone_name.is_empty() {
+        let bt = bone_local_transform_at(id, bone_name, frame, visited)?;
+        let bm = bt.matrix().ok()?;
+        if local_space {
+            return Some((bm, bt, transform_space));
+        }
+        let ob_world = object_world_matrix_at(id, frame, visited, &mut HashSet::new())?;
+        if id.follow("data").is_some_and(|d| d.ty() == "bArmature")
+            && !id.id_name().is_empty()
+            && let Ok(rig) = crate::rig::Rig::read(id.file(), id.id_name(), &[])
+            && let Some(&bone_idx) = rig.pose().names().get(bone_name)
+            && let Ok(eval) = rig.evaluate(frame)
+            && let Some(&posed) = eval.bones.get(bone_idx)
+        {
+            return Some((eval.world * posed, bt, false));
+        }
+        return Some((ob_world * bm, bt, false));
+    }
+    let (trs, local) = object_local_transform_at(id, frame, visited)?;
+    if local_space {
+        Some((local, trs, transform_space))
+    } else {
+        let world = object_world_matrix_at(id, frame, visited, &mut HashSet::new())?;
+        Some((world, trs, false))
+    }
+}
+
+fn eval_transform_var_at(
+    variable: Value<'_>,
+    frame: f32,
+    visited: &mut HashSet<u64>,
+) -> Option<f64> {
+    let target = variable.field("targets")?.at(0)?;
+    let (mat, trs, raw_transform_space) = target_matrix_and_trs_at(target, frame, visited)?;
+    let chan = i32::try_from(target.int("transChan")).ok()?;
+    let rot_mode = i32::try_from(target.int("rotation_mode")).unwrap_or(0);
+    match chan {
+        0..=2 => {
+            let loc = if raw_transform_space {
+                trs.location
+            } else {
+                mat.w_axis.truncate()
+            };
+            Some(f64::from(loc[chan as usize]))
+        }
+        6..=8 => {
+            let sc = if raw_transform_space {
+                trs.scale
+            } else {
+                glam::Vec3::new(
+                    mat.x_axis.truncate().length(),
+                    mat.y_axis.truncate().length(),
+                    mat.z_axis.truncate().length(),
+                )
+            };
+            Some(f64::from(sc[(chan - 6) as usize]))
+        }
+        9 => {
+            let sc = if raw_transform_space {
+                trs.scale
+            } else {
+                glam::Vec3::new(
+                    mat.x_axis.truncate().length(),
+                    mat.y_axis.truncate().length(),
+                    mat.z_axis.truncate().length(),
+                )
+            };
+            Some(f64::from((sc.x + sc.y + sc.z) / 3.0))
+        }
+        3..=5 | 10 => {
+            if rot_mode == 7 {
+                let q = if raw_transform_space {
+                    let q = if trs.rotation_quaternion.length_squared() > 0.0 {
+                        trs.rotation_quaternion.normalize()
+                    } else {
+                        glam::Quat::IDENTITY
+                    };
+                    [q.w, q.x, q.y, q.z]
+                } else {
+                    crate::constraints::mat4_to_quat_blender(mat)
+                };
+                let idx = if chan == 10 { 0 } else { (chan - 2) as usize };
+                Some(f64::from(q[idx]))
+            } else if chan == 10 {
+                let q = crate::constraints::mat4_to_quat_blender(mat);
+                Some(f64::from(2.0 * q[0].clamp(-1.0, 1.0).acos()))
+            } else {
+                let angles =
+                    crate::constraints::driver_rotation_channels(mat, trs.rotation_mode, rot_mode)
+                        .ok()?;
+                Some(f64::from(angles[(chan - 3) as usize]))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_single_prop_at(
+    id: Value<'_>,
+    path: &str,
+    frame: f32,
+    budget: &mut Budget,
+    visited: &mut HashSet<u64>,
+) -> Option<f64> {
+    if path.is_empty() {
+        return None;
+    }
+    if id.ty() == "bNodeTree" && path.starts_with("nodes[") {
+        return resolve_node_tree_value(id, path, frame, visited);
+    }
+    if let Some(rest) = path
+        .strip_prefix("node_tree.")
+        .or_else(|| path.strip_prefix("nodetree."))
+        && let Some(tree) = id.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
+    {
+        return resolve_node_tree_value(tree, rest, frame, visited);
+    }
+    if id.ty() == "Scene" {
+        if let Some(rest) = path
+            .strip_prefix("world.node_tree.")
+            .or_else(|| path.strip_prefix("world.nodetree."))
+            && let Some(tree) = id
+                .follow("world")
+                .and_then(|w| w.follow("nodetree"))
+                .filter(|t| t.ty() == "bNodeTree")
+        {
+            return resolve_node_tree_value(tree, rest, frame, visited);
+        }
+        match path {
+            "frame_current" => return Some(f64::from(frame.floor())),
+            "frame_float" => return Some(f64::from(frame)),
+            "frame_start" => return Some(id.int("r.sfra") as f64),
+            "frame_end" => return Some(id.int("r.efra") as f64),
+            "render.fps" => return Some(id.int("r.frs_sec") as f64),
+            "render.fps_base" => return Some(f64::from(id.float("r.frs_sec_base"))),
+            "render.resolution_x" => return Some(id.int("r.xsch") as f64),
+            "render.resolution_y" => return Some(id.int("r.ysch") as f64),
+            "render.dither_intensity" if id.field("r.dither_intensity").is_some() => {
+                return Some(f64::from(id.float("r.dither_intensity")));
+            }
+            _ => {}
+        }
+    }
+    let sampled = sample_datablock_at(id, frame, visited);
+    if let Some(&v) = sampled.get(&(path.to_owned(), 0)) {
+        return Some(f64::from(v));
+    }
+    let (base_path, comp) = split_trailing_component(path);
+    if let Some(idx) = comp
+        && let Some(&v) = sampled.get(&(base_path.to_owned(), idx))
+    {
+        return Some(f64::from(v));
+    }
+    if let Ok(prop) = resolve_custom_property(id, path, budget) {
+        return Some(match prop {
+            PropValue::Number(v) => v,
+            PropValue::NonNumeric => 0.0,
+        });
+    }
+    if let Some((val, guard)) = resolve_builtin_rna(id, path) {
+        if let Some((gpath, gidx)) = guard
+            && let Some(&anim_val) = sampled.get(&(gpath, gidx))
+        {
+            return Some(f64::from(anim_val));
+        }
+        return Some(val);
+    }
+    let idx = comp.unwrap_or(0) as usize;
+    match (id.ty(), base_path) {
+        ("Material", "diffuse_color") => {
+            let rgba = [id.float("r"), id.float("g"), id.float("b"), id.float("a")];
+            return rgba.get(idx).copied().map(f64::from);
+        }
+        ("Material", "metallic") if comp.is_none() => return Some(f64::from(id.float("metallic"))),
+        ("Material", "roughness") if comp.is_none() => {
+            return Some(f64::from(id.float("roughness")));
+        }
+        ("Material", "specular_intensity") if comp.is_none() => {
+            return Some(f64::from(id.float("spec")));
+        }
+        ("World", "color") => {
+            let rgb = [id.float("horr"), id.float("horg"), id.float("horb")];
+            return rgb.get(idx).copied().map(f64::from);
+        }
+        ("Camera", "lens") if comp.is_none() => return Some(f64::from(id.float("lens"))),
+        ("Camera", "ortho_scale") if comp.is_none() => {
+            return Some(f64::from(id.float("ortho_scale")));
+        }
+        ("Camera", "clip_start") if comp.is_none() => return Some(f64::from(id.float("clipsta"))),
+        ("Camera", "clip_end") if comp.is_none() => return Some(f64::from(id.float("clipend"))),
+        ("Camera", "shift_x") if comp.is_none() => return Some(f64::from(id.float("shiftx"))),
+        ("Camera", "shift_y") if comp.is_none() => return Some(f64::from(id.float("shifty"))),
+        ("Camera", "sensor_width") if comp.is_none() => {
+            return Some(f64::from(id.float("sensor_x")));
+        }
+        ("Camera", "sensor_height") if comp.is_none() => {
+            return Some(f64::from(id.float("sensor_y")));
+        }
+        ("Camera", "dof.focus_distance") if comp.is_none() => {
+            return Some(f64::from(id.float("dof.focus_distance")));
+        }
+        ("Camera", "dof.aperture_fstop") if comp.is_none() => {
+            return Some(f64::from(id.float("dof.aperture_fstop")));
+        }
+        ("Lamp", "energy") if comp.is_none() => {
+            let field = if id.field("energy_new").is_some() {
+                "energy_new"
+            } else {
+                "energy"
+            };
+            return Some(f64::from(id.float(field)));
+        }
+        ("Lamp", "color") => {
+            let rgb = [id.float("r"), id.float("g"), id.float("b")];
+            return rgb.get(idx).copied().map(f64::from);
+        }
+        ("Lamp", "shadow_soft_size") if comp.is_none() => {
+            return Some(f64::from(id.float("radius")));
+        }
+        ("Lamp", "spot_size") if comp.is_none() => return Some(f64::from(id.float("spotsize"))),
+        ("Lamp", "spot_blend") if comp.is_none() => return Some(f64::from(id.float("spotblend"))),
+        ("Lamp", "size") if comp.is_none() => return Some(f64::from(id.float("area_size"))),
+        ("Lamp", "size_y") if comp.is_none() => return Some(f64::from(id.float("area_sizey"))),
+        ("Lamp", "angle") if comp.is_none() => return Some(f64::from(id.float("sun_angle"))),
+        ("Object", "delta_location") => {
+            return id.floats::<3>("dloc").get(idx).copied().map(f64::from);
+        }
+        ("Object", "delta_rotation_euler") => {
+            return id.floats::<3>("drot").get(idx).copied().map(f64::from);
+        }
+        ("Object", "delta_scale") if id.field("dscale").is_some() => {
+            return id.floats::<3>("dscale").get(idx).copied().map(f64::from);
+        }
+        ("Object", "color") if id.field("color").is_some() => {
+            return id.floats::<4>("color").get(idx).copied().map(f64::from);
+        }
+        _ => {}
+    }
+    let field = id.field(base_path).and_then(|f| f.at(idx))?;
+    match field.ty() {
+        "float" if field.bytes().len() == 4 => Some(f64::from(field.float(""))),
+        "double" if field.bytes().len() == 8 => {
+            let raw: [u8; 8] = field.bytes().try_into().ok()?;
+            Some(f64::from_bits(id.header().endian.u64(raw)))
+        }
+        "int" | "short" | "char" | "uchar" | "ushort" | "uint" | "int8_t" | "uint8_t"
+        | "int16_t" | "uint16_t" | "int32_t" | "uint32_t" | "bool" => Some(field.int("") as f64),
+        _ => None,
+    }
+}
+
 fn read_variable(
     variable: Value<'_>,
-    owner: (usize, u64),
+    owner_val: Value<'_>,
+    frame: Option<f32>,
     budget: &mut Budget,
     animated: &mut Vec<String>,
     indexed_guard: &mut Option<(String, i32)>,
+    visited: &mut HashSet<u64>,
 ) -> anyhow::Result<f64> {
-    if i32::try_from(variable.int("type")).unwrap_or(-1) != 0 {
+    let owner = file_key(owner_val);
+    let kind = i32::try_from(variable.int("type")).unwrap_or(-1);
+    if let Some(frame) = frame {
+        match kind {
+            0 => {
+                let Some(target) = variable.field("targets").and_then(|t| t.at(0)) else {
+                    return Ok(0.0);
+                };
+                let fallback = f64::from(target.float("fallback_value"));
+                let use_fallback = target.int("options") & DTAR_OPTION_USE_FALLBACK != 0;
+                let Some(id) = target.follow("id") else {
+                    return Ok(if use_fallback { fallback } else { 0.0 });
+                };
+                let path = field_string(target, &["rna_path", "rna_path_ptr"]);
+                return Ok(resolve_single_prop_at(id, &path, frame, budget, visited)
+                    .unwrap_or(if use_fallback { fallback } else { 0.0 }));
+            }
+            1 => {
+                let (Some(t0), Some(t1)) = (
+                    variable.field("targets").and_then(|t| t.at(0)),
+                    variable.field("targets").and_then(|t| t.at(1)),
+                ) else {
+                    return Ok(0.0);
+                };
+                let (Some((m0, _, _)), Some((m1, _, _))) = (
+                    target_matrix_and_trs_at(t0, frame, visited),
+                    target_matrix_and_trs_at(t1, frame, visited),
+                ) else {
+                    return Ok(0.0);
+                };
+                let q0 = crate::constraints::mat4_to_quat_blender(m0);
+                let q1 = crate::constraints::mat4_to_quat_blender(m1);
+                let dot = (q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3]).abs();
+                return Ok(f64::from(2.0 * dot.clamp(0.0, 1.0).acos()));
+            }
+            2 => {
+                let (Some(t0), Some(t1)) = (
+                    variable.field("targets").and_then(|t| t.at(0)),
+                    variable.field("targets").and_then(|t| t.at(1)),
+                ) else {
+                    return Ok(0.0);
+                };
+                let (Some((m0, trs0, raw0)), Some((m1, trs1, raw1))) = (
+                    target_matrix_and_trs_at(t0, frame, visited),
+                    target_matrix_and_trs_at(t1, frame, visited),
+                ) else {
+                    return Ok(0.0);
+                };
+                let p0 = if raw0 {
+                    trs0.location
+                } else {
+                    m0.w_axis.truncate()
+                };
+                let p1 = if raw1 {
+                    trs1.location
+                } else {
+                    m1.w_axis.truncate()
+                };
+                return Ok(f64::from((p0 - p1).length()));
+            }
+            3 => {
+                return Ok(eval_transform_var_at(variable, frame, visited).unwrap_or(0.0));
+            }
+            4 => {
+                let Some(target) = variable.field("targets").and_then(|t| t.at(0)) else {
+                    return Ok(0.0);
+                };
+                let fallback = f64::from(target.float("fallback_value"));
+                let use_fallback = target.int("options") & DTAR_OPTION_USE_FALLBACK != 0;
+                if target.int("context_property") == 0 {
+                    let file = owner_val.file();
+                    let active_scene = file
+                        .ids("GLOB")
+                        .next()
+                        .and_then(|g| g.follow("curscene"))
+                        .filter(|s| s.ty() == "Scene")
+                        .or_else(|| file.ids("SC").next());
+                    if let Some(sc) = active_scene {
+                        let path = field_string(target, &["rna_path", "rna_path_ptr"]);
+                        return Ok(resolve_single_prop_at(sc, &path, frame, budget, visited)
+                            .unwrap_or(if use_fallback { fallback } else { 0.0 }));
+                    }
+                }
+                return Ok(if use_fallback { fallback } else { 0.0 });
+            }
+            _ => return Ok(0.0),
+        }
+    }
+    if kind != 0 {
         // Transform-derived and context variables would require evaluated
         // transforms. They are not snapshotted; Blender's invalid-target
         // value of zero is used instead.

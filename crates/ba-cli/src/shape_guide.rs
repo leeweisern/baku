@@ -195,6 +195,7 @@ MULTI-ANGLE CONTACT SHEETS, LINT, DIFF & SNAPSHOTS (CLI or MCP `ba_call`; native
   ba run scene.js --views four_angles|orbit|ortho3 --render sheet.png --spp 16
   Visual QA:  render.contact_sheet | image.diff (PSNR/SSIM + diff heatmap) | image.stats
   Audits:     scene.lint | scene.overlaps | scene.validate | scene.inspect | spatial.clearance | spatial.section | mesh.compare | mesh.inspect
+  Batch QA:   ba macro run qa_audit <dir_or_glob>  (zero-token parallel watertight, non-manifold & overlap audit)
   Versions:   snapshot.save | snapshot.diff | snapshot.restore | camera.fit | camera.project
 
 ERROR CODES (single-line diagnostics with got, fuzzy-matched help, and copy-pasteable fix):
@@ -230,6 +231,7 @@ Examples:
   ba run lamp.js --views four_angles --render sheet.png --spp 16 --device GPU
   ba run lamp.js --render final.png --spp 32 --size 960x960 --out lamp.glb --device GPU
   ba run --session desk edit.js --render edited.png --frames 4 --out-dir frames --frame-size 512x512 --frame-spp 16 --device GPU
+  ba macro run <preset_or_path> <inputs...> --out <dir>   # zero-token parallel batch replay
 "##;
 
 pub fn manifest() -> &'static str {

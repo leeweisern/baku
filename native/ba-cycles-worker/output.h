@@ -20,6 +20,7 @@ struct Display {
   std::string view = "AgX";
   std::vector<DisplayCurve> curves;
   bool film_like = false;
+  float dither = 0.0f;
   void apply_curves(float *pixel) const;
 };
 

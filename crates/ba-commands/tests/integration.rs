@@ -203,6 +203,9 @@ mod lazy_eval;
 #[path = "library_paths.rs"]
 mod library_paths;
 #[cfg(feature = "script")]
+#[path = "material_nodetree_animation.rs"]
+mod material_nodetree_animation;
+#[cfg(feature = "script")]
 #[path = "matrix_normalize_matches_stock.rs"]
 mod matrix_normalize_matches_stock;
 #[cfg(feature = "script")]

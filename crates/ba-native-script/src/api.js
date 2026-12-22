@@ -51,8 +51,8 @@ const initial = () => ({
     images:[],curves:[],poses:{},collections:[{name:"Collection",children:[]}],
     scene:{frame_current:1,frame_start:1,frame_end:250,camera:null,world:null,
         render:{engine:"CYCLES",resolution_x:1920,resolution_y:1080,resolution_percentage:100,
-            fps:24,fps_base:1,filepath:"",film_transparent:false,image_settings:{file_format:"PNG",color_mode:"RGBA"}},
-        cycles:{samples:64,device:"CPU",use_denoising:true,max_bounces:12},
+            fps:24,fps_base:1,filepath:"",film_transparent:false,dither_intensity:1,image_settings:{file_format:"PNG",color_mode:"RGBA"}},
+        cycles:{samples:64,device:"CPU",use_denoising:true,max_bounces:12,use_adaptive_sampling:true,adaptive_threshold:0.01,adaptive_min_samples:0},
         view_settings:{view_transform:"Standard",look:"None",exposure:0,gamma:1}}
 });
 const snapshot=__call("studio.read",{});

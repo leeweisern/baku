@@ -854,6 +854,7 @@ fn route(
         Ok(mut value) => {
             if !status && cmd != "session.shutdown" {
                 metadata(&dir, cmd, &mut value)?;
+                crate::macro_cmd::record_native_journal(g, cmd, p);
             }
             if matches!(cmd, "session.info" | "session.ping" | "session.shutdown") {
                 value["session_id"] = json!(name);

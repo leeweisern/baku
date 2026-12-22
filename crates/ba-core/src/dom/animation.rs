@@ -1282,6 +1282,21 @@ impl NativeEngine {
         } else {
             Key::data(namespace_owner, target_old)
         };
+        if action_old != 0
+            && target.ty() == "bNodeTree"
+            && let Ok(owner_handle) = self.handle(target_key)
+            && let Ok((record, leaf)) = self.resolve_record(owner_handle, &action_path)
+            && let Some(action) = file.get(action_old).and_then(ba_blend::rig::action)
+            && !action
+                .slot_fcurves(slot_handle)
+                .any(|c| c.rna_path == action_path)
+            && let Some(existing) = action.slot_fcurves(slot_handle).find(|c| {
+                self.resolve_record(owner_handle, &c.rna_path)
+                    .is_ok_and(|(found, rest)| found.key == record.key && rest == leaf)
+            })
+        {
+            action_path = existing.rna_path.clone();
+        }
         Ok(AnimOwner {
             namespace_owner,
             target_key,

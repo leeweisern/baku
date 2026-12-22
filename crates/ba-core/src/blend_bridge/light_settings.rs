@@ -4,6 +4,7 @@
 use ba_blend::{Blend, Value};
 use ba_scene_graph::{Scene, wire};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 
 pub(super) fn properties<'a>(id: Value<'a>, name: &str) -> Option<Value<'a>> {
     ["id.system_properties", "id.properties"]
@@ -150,6 +151,33 @@ pub(in crate::blend_bridge) fn caustic_settings(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::blend_bridge) struct AdaptiveProfile {
+    pub use_adaptive_sampling: bool,
+    pub adaptive_threshold: f32,
+    pub adaptive_min_samples: i32,
+    pub dither_intensity: f32,
+}
+
+pub(in crate::blend_bridge) fn adaptive_profile(
+    cycles: &dyn Fn(&str) -> Option<f32>,
+    dither: Option<f32>,
+) -> AdaptiveProfile {
+    AdaptiveProfile {
+        use_adaptive_sampling: cycles("use_adaptive_sampling") != Some(0.),
+        adaptive_threshold: cycles("adaptive_threshold")
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(0.01),
+        adaptive_min_samples: cycles("adaptive_min_samples")
+            .filter(|v| v.is_finite() && (0.0..=4096.0).contains(v))
+            .unwrap_or(0.0) as i32,
+        dither_intensity: dither
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 2.0),
+    }
+}
+
 pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
     let Some(source) = file
         .ids("GLOB")
@@ -161,6 +189,24 @@ pub(in crate::blend_bridge) fn apply(file: &Blend<'_>, scene: &mut Scene) {
         return;
     };
     let group = properties(source, "cycles");
+    let dither = source.field("r.dither_intensity").map(|f| f.float(""));
+    let adaptive = adaptive_profile(&|name| number(group, name), dither);
+    if scene.provenance.contains("\ncycles-v1 ")
+        && !scene.provenance.contains("\ncycles-v2 ")
+        && (adaptive.use_adaptive_sampling
+            || adaptive.adaptive_threshold != 0.01
+            || adaptive.adaptive_min_samples != 0
+            || adaptive.dither_intensity != 0.0)
+    {
+        let _ = write!(
+            scene.provenance,
+            "\ncycles-v2 {} {} {} {}",
+            u32::from(adaptive.use_adaptive_sampling),
+            adaptive.adaptive_threshold,
+            adaptive.adaptive_min_samples,
+            adaptive.dither_intensity
+        );
+    }
     let (reflective, refractive, biased) = caustic_settings(&|name| number(group, name));
     let mut data = b"BALIT001".to_vec();
     let settings = u32::from(reflective) | (u32::from(refractive) << 1) | (u32::from(biased) << 2);

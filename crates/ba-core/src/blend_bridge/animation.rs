@@ -109,6 +109,75 @@ pub(super) fn parent_local(file: &Blend<'_>, raw: Value<'_>, frame: f32) -> Opti
     (m.is_finite() && m.determinant().abs() > 1e-20).then_some(m)
 }
 
+pub(super) fn eval_owner_channels(
+    file: &Blend<'_>,
+    owner: Value<'_>,
+    frame: f32,
+) -> Option<(action::Values, action::Values)> {
+    let adt = owner.follow("adt")?;
+    let mut action_vals = action::Values::new();
+    if let Some(data) = action::anim_data(owner)
+        && (data.action != 0 || !data.tracks.is_empty())
+    {
+        let actions: Vec<_> = file.actions().collect();
+        let stacks = fmodifier::stacks(file, &actions);
+        if let Ok(sampled) =
+            action::evaluate_with(&data, &actions, frame, &action::Values::new(), &stacks)
+        {
+            action_vals = sampled;
+        }
+    }
+    let mut driver_vals = action::Values::new();
+    if adt.ptr("drivers.first") != 0
+        && let Ok(drivers) = ba_anim::driver::Drivers::read_at(owner, frame)
+    {
+        let mut driven = action_vals.clone();
+        if drivers.evaluate(frame, &mut driven).is_ok() {
+            for (dpath, dindex) in drivers.driven_channels() {
+                if let Some(&val) = driven.get(&(dpath.to_owned(), dindex)) {
+                    driver_vals.insert((dpath.to_owned(), dindex), val);
+                }
+            }
+        }
+    }
+    Some((action_vals, driver_vals))
+}
+
+pub(super) fn sample_node_tree(
+    file: &Blend<'_>,
+    tree_val: Value<'_>,
+    frame: f32,
+    tree: &mut ba_blend::material::NodeTree,
+) {
+    if let Some((action_vals, driver_vals)) = eval_owner_channels(file, tree_val, frame) {
+        for values in [action_vals, driver_vals] {
+            for ((path, index), value) in values {
+                let _ = binding::apply_node_tree(tree, &path, index, value);
+            }
+        }
+    }
+}
+
+pub(super) fn sample_material(
+    file: &Blend<'_>,
+    mat_val: Value<'_>,
+    frame: f32,
+    mat: &mut ba_blend::material::Material,
+) {
+    if let Some((action_vals, driver_vals)) = eval_owner_channels(file, mat_val, frame) {
+        for values in [action_vals, driver_vals] {
+            for ((path, index), value) in values {
+                let _ = binding::apply_material(mat, &path, index, value);
+            }
+        }
+    }
+    if let Some(tree_val) = mat_val.follow("nodetree").filter(|t| t.ty() == "bNodeTree")
+        && let Some(tree) = mat.node_tree.as_mut()
+    {
+        sample_node_tree(file, tree_val, frame, tree);
+    }
+}
+
 pub(super) fn sample(file: &Blend<'_>, objects: &mut [Object], frame: f32) -> Influences {
     let influences = sample_actions(file, objects, frame);
     if file.evaluation() == ba_blend::scene::InstanceMode::Viewport {

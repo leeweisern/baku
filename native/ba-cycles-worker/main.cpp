@@ -172,6 +172,9 @@ void apply_profile(Scene &scene, const CyclesProfile &profile)
   integrator->set_ao_additive_factor(profile.fast_gi && profile.fast_gi_method == 1 ? profile.ao_energy :
                                                                                       0.0f);
   integrator->set_ao_distance(profile.ao_distance);
+  integrator->set_use_adaptive_sampling(profile.adaptive_sampling);
+  integrator->set_adaptive_threshold(profile.adaptive_threshold);
+  integrator->set_adaptive_min_samples(profile.adaptive_min_samples);
   integrator->set_use_light_tree(profile.light_tree);
   if (integrator->use_light_tree_is_modified())
     scene.light_manager->tag_update(&scene, LightManager::UPDATE_ALL);
@@ -189,7 +192,6 @@ void configure(Scene &scene, const Settings &job, const AovPlan *aovs)
   auto *integrator = scene.integrator;
   integrator->set_seed(job.seed);
   integrator->set_aa_samples(job.samples);
-  integrator->set_use_adaptive_sampling(false);
   apply_profile(scene, job.profile);
   // Match Blender's combined-pass catcher compositing. Explicit AOV
   // plates retain their separate coverage and transparent-film contract.

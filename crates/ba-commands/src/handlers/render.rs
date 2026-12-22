@@ -108,10 +108,12 @@ fn cancelled_render() -> CommandError {
     CommandError::new(ErrorCode::JobCancelled, "The render was cancelled")
 }
 
-/// The shim returns either the device message or Blender's "Error: ...\n"
-/// report. Do not match substrings: a second report may be a permanent error.
+/// The worker or shim returns the device message, "Error: ...\n", or
+/// `LiveRenderer`'s "live Cycles worker: ..." prefix. Do not match substrings:
+/// a second report may be a permanent error.
 fn cold_metal_kernel(message: &str) -> bool {
     let line = message.trim();
+    let line = line.strip_prefix("live Cycles worker: ").unwrap_or(line);
     let line = line.strip_prefix("Error: ").unwrap_or(line);
     line.strip_prefix("Metal kernel ")
         .and_then(|s| s.strip_suffix(" was not compiled for this scene"))
@@ -7700,5 +7702,24 @@ mod tests {
         assert_eq!(eevee["engine"], "CYCLES");
         assert_eq!(eevee["fallback_engine"], "CYCLES");
         assert!(eevee_path.is_file());
+    }
+
+    #[test]
+    fn cold_metal_kernel_recognizes_live_worker_prefix_without_substring_matches() {
+        assert!(cold_metal_kernel(
+            "Metal kernel shader_eval_volume_density was not compiled for this scene"
+        ));
+        assert!(cold_metal_kernel(
+            "Error: Metal kernel shader_eval_volume_density was not compiled for this scene\n"
+        ));
+        assert!(cold_metal_kernel(
+            "live Cycles worker: Metal kernel shader_eval_volume_density was not compiled for this scene"
+        ));
+        assert!(!cold_metal_kernel(
+            "live Cycles worker: Metal kernel shader_eval_volume_density was not compiled for this scene\nError: device lost"
+        ));
+        assert!(!cold_metal_kernel(
+            "live Cycles worker: Metal kernel  was not compiled for this scene"
+        ));
     }
 }

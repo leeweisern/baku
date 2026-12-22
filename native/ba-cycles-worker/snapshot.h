@@ -651,6 +651,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
           "unsupported render settings");
   render.end();
   Settings settings{int(width), int(height), int(spp), int(seed), false, {}, profile};
+  settings.display.dither = profile.dither;
   auto name = [&](Hash h) {
     auto table = store.get(h, 14);
     require(table.u32() == 1, "expected one color name");

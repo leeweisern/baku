@@ -66,6 +66,11 @@ ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }
 ba-hair-gpu = { path = "../ba-hair-gpu" }
 ba-core = { path = "../ba-core", default-features = false }
+ba-native-script = { path = "../ba-native-script" }
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
 ba-blend = { path = "../ba-blend" }
 ba-anim = { path = "../ba-anim" }
 ba-scene-graph = { path = "../ba-scene-graph" }

@@ -237,15 +237,18 @@ fn lower_light(
     scene: &mut Scene,
     dir: &Path,
 ) -> Result<graph::Light> {
+    let frame = scene.frame as f32 + scene.subframe;
     let mut out = light(entity, l, pose);
-    if let Some(tree) = blend
+    if let Some(tree_val) = blend
         .get(l.old)
         .and_then(|v| v.follow("nodetree"))
         .filter(|v| v.ty() == "bNodeTree")
-        .map(ba_blend::material::NodeTree::from_value)
-        && let Some(graph) = surface::light_graph(blend, &tree, scene, dir)?
     {
-        out.shader = scene.resources.material(&graph)?;
+        let mut tree = ba_blend::material::NodeTree::from_value(tree_val);
+        animation::sample_node_tree(blend, tree_val, frame, &mut tree);
+        if let Some(graph) = surface::light_graph(blend, &tree, scene, dir)? {
+            out.shader = scene.resources.material(&graph)?;
+        }
     }
     Ok(out)
 }
@@ -275,17 +278,21 @@ fn visibility(o: &Object) -> u32 {
 fn background(
     blend: &Blend<'_>,
     world: &ba_blend::scene::World,
+    frame: f32,
     scene: &mut Scene,
     dir: &Path,
 ) -> Result<()> {
-    if let Some(tree) = blend
+    if let Some(tree_val) = blend
         .get(world.old)
         .and_then(|w| w.follow("nodetree"))
-        .map(ba_blend::material::NodeTree::from_value)
-        && let Some(graph) = surface::graph(blend, &tree, scene, dir, "ShaderNodeOutputWorld")?
+        .filter(|t| t.ty() == "bNodeTree")
     {
-        scene.world.shader = scene.resources.material(&graph)?;
-        return Ok(());
+        let mut tree = ba_blend::material::NodeTree::from_value(tree_val);
+        animation::sample_node_tree(blend, tree_val, frame, &mut tree);
+        if let Some(graph) = surface::graph(blend, &tree, scene, dir, "ShaderNodeOutputWorld")? {
+            scene.world.shader = scene.resources.material(&graph)?;
+            return Ok(());
+        }
     }
     surface::world(world, scene)
 }
@@ -452,15 +459,18 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
             }
         }
     }
-    if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
-        background(blend, &w, &mut scene, dir)?;
-    }
-    let mut objects: Vec<_> = blend.objects().collect();
     scene.subframe = source.map_or(0., |sc| sc.float("r.subframe"));
     let frame = scene.frame as f32 + scene.subframe;
+    if let Some(w) = blend.worlds().find(|w| w.old == world || source.is_none()) {
+        background(blend, &w, frame, &mut scene, dir)?;
+    }
+    let mut objects: Vec<_> = blend.objects().collect();
     let influences = animation::sample(blend, &mut objects, frame);
     let mut axes = HashMap::new();
-    for m in blend.materials() {
+    for mut m in blend.materials() {
+        if let Some(raw) = blend.get(m.old) {
+            animation::sample_material(blend, raw, frame, &mut m);
+        }
         let mut graph = surface::lower(blend, &m, &mut scene, dir)
             .with_context(|| format!("material {}", m.name))?;
         let id = key(b"MA", m.old);

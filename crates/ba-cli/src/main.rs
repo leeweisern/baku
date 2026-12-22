@@ -17,6 +17,7 @@ mod extension_cmd;
 mod fluid_cmd;
 mod gpu_cmd;
 mod image;
+mod macro_cmd;
 mod native;
 mod run_cmd;
 mod shape_guide;
@@ -173,6 +174,10 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if diff_cmd::handles(&cmd) => diff_cmd::run(&globals, &cmd, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
+        Invocation::Run { cmd, args } if cmd == "macro" => macro_cmd::run(&globals, &args),
+        Invocation::Run { cmd, args } if macro_cmd::handles_dotted(&cmd, &args) => {
+            macro_cmd::run_dotted(&globals, &cmd, &args)
+        }
         Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "status" && args.is_empty() => {
             run_command(&globals, "status", &[])
@@ -290,6 +295,9 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     // Files are measured here, like `ba image stats|diff`: no session is involved.
     if matches!(command, "image.stats" | "image.diff") {
         return image::run_command(globals, command, &params);
+    }
+    if command.starts_with("macro.") {
+        return macro_cmd::run_command(globals, command, &params);
     }
     if command == "bake"
         && let Some(path) = params["path"].as_str()

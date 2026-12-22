@@ -586,7 +586,7 @@ fn safe_asin(x: f32) -> f32 {
 
 /// Blender's mat4_to_quat: normalize the rotation columns, make the matrix
 /// proper, then decompose to a canonical (w >= 0) unit quaternion.
-fn mat4_to_quat_blender(m: Mat4) -> [f32; 4] {
+pub(crate) fn mat4_to_quat_blender(m: Mat4) -> [f32; 4] {
     let a = mat3_array(mat3_of(m));
     let mut cols = [Vec3::ZERO; 3];
     for i in 0..3 {
